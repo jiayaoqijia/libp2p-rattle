@@ -1,6 +1,7 @@
-# A private network for tools/network/run.sh: one node each of the clients that speak yamux
-# over TCP. Lighthouse and Prysm always do, and Teku if it is asked to. Each of them also
-# dials the peer that listens on the host, whose id run.sh puts in for PEER.
+# A private network for tools/network/run.sh: one node each of five clients. Over TCP,
+# Lighthouse and Prysm speak yamux, and Teku does if it is asked to. Nimbus and Lodestar
+# only speak mplex. Each of them also dials the peer that listens on the host, whose id
+# run.sh puts in for PEER.
 participants:
   - el_type: geth
     cl_type: lighthouse
@@ -15,6 +16,12 @@ participants:
     cl_extra_params:
       - "--Xp2p-yamux-enabled=true"
       - "--p2p-static-peers=/ip4/172.17.0.1/tcp/9300/p2p/PEER"
+  - el_type: geth
+    cl_type: nimbus
+    cl_extra_params: ["--direct-peer=/ip4/172.17.0.1/tcp/9300/p2p/PEER"]
+  - el_type: geth
+    cl_type: lodestar
+    cl_extra_params: ["--directPeers=/ip4/172.17.0.1/tcp/9300/p2p/PEER"]
 network_params:
   network: kurtosis
   preset: mainnet

@@ -66,6 +66,17 @@ FAULTS = [
         ("stream.receive_window.saturating_sub(header.length)", "stream.receive_window - header.length")]),
     ("yamux", "connection.rs", "an overflow", [
         ("stream.send_window.saturating_add(header.length)", "stream.send_window + header.length")]),
+    ("mplex", "frame.rs", "a slice past the end", [
+        ("        let Some(rest) = bytes.get(size..) else {\n            return Ok(None);\n        };",
+         "        let rest = &bytes[size..];")]),
+    ("mplex", "connection.rs", "a slice past the end", [
+        ("        let Some((data, rest)) = bytes.split_at_checked(size) else {\n            return bytes;\n        };",
+         "        let (data, rest) = bytes.split_at(self.data_left as usize);")]),
+    ("mplex", "connection.rs", "an underflow", [("stream.unread.saturating_sub(size)", "stream.unread - size")]),
+    ("mplex", "connection.rs", "an overflow that a peer chooses", [
+        ("stream.unread.saturating_add(size)", "stream.unread + size")]),
+    ("mplex", "connection.rs", "an overflow after too many streams", [
+        ("self.next = id.checked_add(1)?;", "self.next = id + 1;")]),
     ("identify", "message.rs", "a slice past the end", [
         ("    match text.get(..LONGEST) {\n        Some(start) => start.to_vec(),\n        None => text.to_vec(),\n    }",
          "    text[..LONGEST].to_vec()")]),
@@ -83,6 +94,8 @@ FAULTS = [
         ("if let Some((_, median, _)) = mesh.get(mesh.len() / 2) {", "if let (_, median, _) = &mesh[mesh.len() / 2] {")]),
     ("p2p_connection", "connection.rs", "an underflow", [
         ("data.len().saturating_sub(rest.len())", "(data.len() - rest.len())")]),
+    ("p2p_connection", "connection.rs", "an index past the end", [
+        ("if let Some(protocol) = self.multiplexers.get(place) {", "{\n                        let protocol = &self.multiplexers[place];")]),
     ("peer", "link.rs", "a slice past the end", [
         ("        let Some(bytes) = buffer.get(..size) else {\n            return news;\n        };", "        let bytes = &buffer[..size + 1];")]),
     ("peer", "never_panics.rt", "a clock that may panic", [("UNIX_EPOCH.try_elapsed()", "UNIX_EPOCH.elapsed()")]),
@@ -97,6 +110,8 @@ HARMLESS = [
     ("yamux", "connection.rs", "the size was cut to what is there", [
         ("        let Some((data, rest)) = bytes.split_at_checked(size) else {\n            return bytes;\n        };",
          "        let (data, rest) = bytes.split_at(size);")]),
+    ("mplex", "connection.rs", "the size was cut to what is left", [
+        ("self.data_left.saturating_sub(size as u32)", "self.data_left - size as u32")]),
     ("gossipsub", "router.rs", "a topic was just added", [
         ("Some(self.topics.len().saturating_sub(1))", "Some(self.topics.len() - 1)")]),
 ]

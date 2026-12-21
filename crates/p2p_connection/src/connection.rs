@@ -1,26 +1,28 @@
 // A whole libp2p connection over TCP: both sides agree on Noise, prove who they are, agree
-// on yamux, and then agree on a protocol for each stream. Bytes come in, and bytes and
-// events go out.
+// on a multiplexer, and then agree on a protocol for each stream. Bytes come in, and bytes
+// and events go out.
 //
 // A side with only one protocol to propose doesn't wait for the answer, which saves a round
-// trip each for Noise, yamux and most streams.
+// trip each for Noise and most streams. There are two multiplexers, and yamux is proposed
+// first, as Ethereum asks for. So nothing of either is sent before both sides agree: one
+// that only knows mplex would take yamux's frames for the next proposal.
 
+use crate::multiplexer::{MPLEX, Multiplexer, YAMUX};
 use multistream::{Negotiation, Outcome};
 use noise::{Entropy, NoiseError, Opening, Session};
 use p2p_address::{PeerId, PublicKey, SecretKey};
-use yamux::{Config, Yamux};
+use yamux::Config;
 
 pub const NOISE: &[u8] = b"/noise";
-pub const YAMUX: &[u8] = b"/yamux/1.0.0";
 
 /// Why a connection can't go on. It has to be closed, after what `take_output` gives was
 /// sent.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ConnectionError {
-    /// The other side doesn't speak Noise or yamux.
+    /// The other side doesn't speak Noise, or neither yamux nor mplex.
     Protocol,
     Noise(NoiseError),
-    /// The other side broke yamux's rules.
+    /// The other side broke the rules of the multiplexer, which is yamux or mplex.
     Yamux,
     /// The connection had failed before.
     Closed,
@@ -45,7 +47,8 @@ pub enum Event {
     Data(u32, Vec<u8>),
     /// The other side won't send more on a stream.
     Finished(u32),
-    /// The other side has cut a stream off.
+    /// The other side has cut a stream off. With mplex, this side does it too if too many
+    /// bytes of a stream weren't `consumed`.
     Reset(u32),
     /// The other side takes no new streams.
     GoAway(u32),
@@ -70,8 +73,12 @@ pub struct Connection {
     security: Option<Negotiation>,
     opening: Option<Opening>,
     session: Option<Session>,
-    muxer: Option<Negotiation>,
-    yamux: Yamux,
+    choice: Option<Negotiation>,
+    /// The multiplexers to choose from, the best one first.
+    pub(crate) multiplexers: Vec<Vec<u8>>,
+    config: Config,
+    /// Stays without use until both sides agree on one.
+    multiplexer: Multiplexer,
     ready: bool,
     broken: bool,
     streams: Vec<Stream>,
@@ -86,8 +93,10 @@ impl Connection {
             security: None,
             opening: Some(opening),
             session: None,
-            muxer: None,
-            yamux: Yamux::new(dialed, config),
+            choice: None,
+            multiplexers: vec![YAMUX.to_vec(), MPLEX.to_vec()],
+            config,
+            multiplexer: Multiplexer::new(YAMUX, dialed, config),
             ready: false,
             broken: false,
             streams: Vec::new(),
@@ -138,7 +147,7 @@ impl Connection {
 
     /// The bytes that have to be sent. Take and send them before you receive more.
     pub fn take_output(&mut self) -> Vec<u8> {
-        let frames = self.yamux.take_output();
+        let frames = self.multiplexer.take_output();
         if !frames.is_empty() {
             if let Some(session) = &mut self.session {
                 if session.send(&frames, &mut self.output).is_err() {
@@ -200,22 +209,27 @@ impl Connection {
             }
             None => return Err(ConnectionError::Closed),
         }
-        if let Some(mut negotiation) = self.muxer.take() {
+        if let Some(mut negotiation) = self.choice.take() {
             let mut answer = Vec::new();
             let outcome = negotiation.receive(&text, &mut answer);
             self.encrypt(&answer)?;
             match outcome {
                 Outcome::Waiting => {
-                    self.muxer = Some(negotiation);
+                    self.choice = Some(negotiation);
                     return Ok(());
                 }
-                Outcome::Agreed(_, rest) => text = rest,
+                Outcome::Agreed(place, rest) => {
+                    text = rest;
+                    if let Some(protocol) = self.multiplexers.get(place) {
+                        self.multiplexer = Multiplexer::new(protocol, self.dialed, self.config);
+                    }
+                }
                 Outcome::Failed => return Err(ConnectionError::Protocol),
             }
             self.ready = true;
             events.push(Event::Ready);
         }
-        match self.yamux.receive(&text) {
+        match self.multiplexer.receive(&text) {
             Ok(happened) => {
                 for event in happened {
                     self.pass_on(event, events);
@@ -240,13 +254,13 @@ impl Connection {
     fn secure(&mut self, session: Session, events: &mut Vec<Event>) -> Result<(), ConnectionError> {
         events.push(Event::Secured(*session.remote()));
         self.session = Some(session);
-        let protocols = vec![YAMUX.to_vec()];
+        let protocols = self.multiplexers.clone();
         if self.dialed {
             let mut proposal = Vec::new();
-            self.muxer = Some(Negotiation::dial(protocols, &mut proposal));
+            self.choice = Some(Negotiation::dial(protocols, &mut proposal));
             self.encrypt(&proposal)
         } else {
-            self.muxer = Some(Negotiation::listen(protocols));
+            self.choice = Some(Negotiation::listen(protocols));
             Ok(())
         }
     }
@@ -279,7 +293,7 @@ impl Connection {
         }
     }
 
-    /// Handles an event of yamux, which may be part of the choice of a protocol.
+    /// Handles an event of the multiplexer, which may be part of the choice of a protocol.
     fn pass_on(&mut self, event: yamux::Event, events: &mut Vec<Event>) {
         match event {
             yamux::Event::Opened(id) => {
@@ -338,8 +352,8 @@ impl Connection {
         match negotiation.receive(&data, &mut answer) {
             Outcome::Waiting => {
                 stream.negotiation = Some(negotiation);
-                self.yamux.consumed(id, data.len());
-                self.yamux.send(id, &answer);
+                self.multiplexer.consumed(id, data.len());
+                self.multiplexer.send(id, &answer);
             }
             Outcome::Agreed(place, rest) => {
                 let proposed = std::mem::take(&mut stream.protocols);
@@ -348,9 +362,9 @@ impl Connection {
                     Some(protocol) => protocol.clone(),
                     None => Vec::new(),
                 };
-                self.yamux
+                self.multiplexer
                     .consumed(id, data.len().saturating_sub(rest.len()));
-                self.yamux.send(id, &answer);
+                self.multiplexer.send(id, &answer);
                 events.push(Event::Opened {
                     stream: id,
                     protocol,
@@ -371,7 +385,7 @@ impl Connection {
             None => false,
         };
         self.remove(id);
-        self.yamux.reset(id);
+        self.multiplexer.reset(id);
         if ours {
             events.push(Event::Refused(id));
         }
@@ -385,10 +399,10 @@ impl Connection {
         if !self.is_ready() {
             return None;
         }
-        let id = self.yamux.open()?;
+        let id = self.multiplexer.open()?;
         let mut proposal = Vec::new();
         let negotiation = Negotiation::dial(protocols.clone(), &mut proposal);
-        self.yamux.send(id, &proposal);
+        self.multiplexer.send(id, &proposal);
         self.streams.push(Stream {
             id,
             ours: true,
@@ -409,18 +423,20 @@ impl Connection {
             }
             None => false,
         };
-        takes && self.yamux.send(id, bytes)
+        takes && self.multiplexer.send(id, bytes)
     }
 
     /// How many bytes wait because the other side hasn't read what came before. If they
-    /// are too many, it is best to cut the stream off.
+    /// are too many, it is best to cut the stream off. In mplex a side can't say how much it
+    /// has read, so these are the bytes since the last `take_output`.
     pub fn waiting(&mut self, id: u32) -> usize {
-        self.yamux.waiting(id)
+        self.multiplexer.waiting(id)
     }
 
-    /// Says that so many bytes of a stream were used, so that more may come.
+    /// Says that so many bytes of a stream were used, so that more may come. In mplex they
+    /// come anyway, and a stream with more unused bytes than the window is cut off.
     pub fn consumed(&mut self, id: u32, size: usize) {
-        self.yamux.consumed(id, size);
+        self.multiplexer.consumed(id, size);
     }
 
     /// Ends this side's half of a stream.
@@ -428,21 +444,21 @@ impl Connection {
         if let Some(stream) = self.stream(id) {
             stream.finished = true;
         }
-        self.yamux.finish(id);
+        self.multiplexer.finish(id);
         self.remove_if_over(id);
     }
 
     /// Cuts a stream off.
     pub fn reset(&mut self, id: u32) {
         self.remove(id);
-        self.yamux.reset(id);
+        self.multiplexer.reset(id);
     }
 
     /// Tells the other side that the connection ends for a reason, which is 0 if all is
-    /// well.
+    /// well. mplex has no words for that, so there only closing the socket does.
     pub fn go_away(&mut self, reason: u32) {
         if self.is_ready() {
-            self.yamux.go_away(reason);
+            self.multiplexer.go_away(reason);
         }
     }
 }

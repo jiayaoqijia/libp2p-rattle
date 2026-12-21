@@ -25,6 +25,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mplex"
+version = "0.1.0"
+dependencies = [
+ "p2p_wire",
+]
+
+[[package]]
 name = "multistream"
 version = "0.1.0"
 dependencies = [
@@ -55,6 +62,7 @@ dependencies = [
 name = "p2p_connection"
 version = "0.1.0"
 dependencies = [
+ "mplex",
  "multistream",
  "noise",
  "p2p_address",

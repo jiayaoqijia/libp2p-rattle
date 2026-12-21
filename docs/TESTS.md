@@ -5,11 +5,11 @@ What was run, what came out, and how to repeat it. What is proved is in
 
 | What | Result |
 |---|---|
-| [Cargo's tests](#cargos-tests) | 77 of 77 pass |
+| [Cargo's tests](#cargos-tests) | 92 of 92 pass |
 | [Vectors with the proved program](#vectors-with-the-proved-program) | 3 of 3 pass |
-| [Broken code](#broken-code) | 36 of 36 faults refused, 3 of 3 harmless changes accepted |
+| [Broken code](#broken-code) | 42 of 42 faults refused, 4 of 4 harmless changes accepted |
 | [Hostile connections](#hostile-connections) | 5000, and the program goes on |
-| [A private network](#a-private-network) | Blocks from Lighthouse, Prysm and Teku. Nimbus and Lodestar can't be reached over TCP. |
+| [A private network](#a-private-network) | Blocks from Lighthouse, Prysm and Teku over yamux, and from Nimbus and Lodestar over mplex |
 
 ## Cargo's tests
 
@@ -23,10 +23,12 @@ They run on any system. In these builds the cipher is a stand-in without a proof
 | Crate | Tests | Among them |
 |---|---|---|
 | `gossipsub` | 15 | A network of nodes in memory, scores, floods, broken promises, grafts during a backoff |
+| `mplex` | 10 | The specification's bytes, the same number on both sides, limits, resets, broken rules, streams and nonsense at random |
+| `p2p_connection` | 10 | Both multiplexers, a side with only mplex that dials or listens, and one that refuses yamux and sees each byte that is sent. 2000 conversations with a peer that has a good key and sends nonsense inside of the encryption. |
 | `p2p_address` | 9 | The keys and ids of libp2p's specification, a signature with the nonce of RFC 6979 |
 | `yamux` | 9 | Windows, limits, resets, broken rules, streams and nonsense at random |
 | `noise` | 7 | Vectors of cacophony and snow, changed and cut messages, keys that don't fit |
-| `multistream`, `p2p_connection`, `p2p_secp256k1`, `p2p_wire` | 5 each | The specifications' bytes. In `p2p_connection`, 1000 conversations with a peer that has a good key and sends nonsense inside of the encryption. |
+| `multistream`, `p2p_secp256k1`, `p2p_wire` | 5 each | The specifications' bytes |
 | `x25519` | 4 | RFC 7748 |
 | `identify`, `p2p_sha256`, `p2p_snappy` | 3 each | RFC 4231 |
 | `chacha20_poly1305`, `p2p_table` | 2 each | RFC 8439, on the stand-in |
@@ -46,9 +48,9 @@ sealed text changed, and two whole conversations in Noise, message by message.
 tools/break_proofs.py ../broken
 ```
 
-It changes the code in 36 ways that could make it panic or never end, one at a time: a bound
+It changes the code in 42 ways that could make it panic or never end, one at a time: a bound
 that is off by one, a check that is gone, a loop that doesn't move on. Each one leaves a goal
-open. Three changes that look alike but are harmless are accepted. It took less than 8 minutes on
+open. Four changes that look alike but are harmless are accepted. It took less than 4 minutes on
 32 cores. This says that the proofs watch these places. It says nothing about faults that
 lead to a wrong answer, which they don't look for.
 
@@ -73,40 +75,42 @@ tools/network/run.sh ../net 600
 It needs docker, [kurtosis](https://github.com/kurtosis-tech/kurtosis) and `jq`, and starts a
 network of its own with
 [ethereum-package](https://github.com/ethpandaops/ethereum-package). It takes the current
-images, so the versions will differ from these: Lighthouse v8.3.3, Prysm v7.4.0 and Teku
-v26.12.0, each with geth. The `peer` is the one with the proofs.
+images, so the versions will differ from these: Lighthouse v8.3.3, Prysm v7.4.0, Teku
+v26.12.0, Nimbus v26.12.0 and Lodestar v2.0.0, each with geth. The `peer` is the one with
+the proofs. `ENCLAVE` gives the network another name than `libp2p`.
+
+Over TCP, Nimbus and Lodestar only offer mplex. The others take yamux, which Teku only has
+with `--Xp2p-yamux-enabled=true`, as in `tools/network/network.yaml`.
 
 | Run | Seconds | Blocks | Slots | Connections at the end |
 |---|---|---|---|---|
-| Dials Lighthouse alone | 33 | 3 | 4 to 6 | 1 |
-| Dials Prysm alone | 36 | 3 | 7 to 9 | 1 |
-| Dials Teku alone | 36 | 3 | 10 to 12 | 1 |
-| Dials all three | 600 | 50, and 98 copies sent on | 13 to 62, each once | 3 |
-| Listens, and Prysm and Teku dial | whole run | 59 | 4 to 62, each once | not looked at |
-| Listens, and all three dial, in a second run | whole run | 19, from each of the three | not looked at | not looked at |
+| Dials Lighthouse alone | 29 | 3 | 1 to 3 | 1 |
+| Dials Prysm alone | 36 | 3 | 4 to 6 | 1 |
+| Dials Teku alone | 36 | 3 | 7 to 9 | 1 |
+| Dials Nimbus alone, with mplex | 36 | 3 | 10 to 12 | 1 |
+| Dials Lodestar alone, with mplex | 36 | 3 | 13 to 15 | 1 |
+| Dials all five | 600 | 51, and 177 copies sent on | 15 to 65, each once | 5 |
+| Listens, and all five dial | whole run | 65 | 1 to 65, each once | not looked at |
 
-Before the end, all three clients said over their APIs that they were connected to the peer
-that had dialed them, and Teku gave it a score of 2.76.
+Of the blocks from all five at once, 9 came first from Nimbus and 11 from Lodestar when the
+peer had dialed, and 11 and 12 when it had listened.
 
-An earlier run of 20 minutes with Lighthouse and Prysm, in another network, got 100 blocks,
-slots 30 to 129, each once, and sent 81 copies on. Lighthouse gave the peer a gossipsub score
-of 0.06 after a minute. Neither client's log had a word about a penalty or an error for it.
+Before the end, all five clients said over their APIs that they were connected to the peer
+that had dialed them, and Teku gave it a score of 0.80.
 
 What these runs don't show: subnets, large messages, blocks at mainnet's size, many peers, or
-a network with attackers. The blocks had 1387 to 1629 bytes compressed.
+a network with attackers. The blocks had 1388 bytes compressed.
 
-A last run of 400 seconds, with the program built from the published sources, got 34 blocks,
-slots 12 to 45, each once, and sent 67 copies on. The peer that listened got 43, from all three
-clients.
-
-### Nimbus and Lodestar
-
-Over TCP, both only offer mplex. The handshake with Noise works with each, and then the
-connection ends with "no common protocol". Teku does the same unless it is started with
-`--Xp2p-yamux-enabled=true`, as `tools/network/network.yaml` does.
+Before there was mplex, a run of 20 minutes with Lighthouse and Prysm got 100 blocks, slots
+30 to 129, each once, and sent 81 copies on. Lighthouse gave the peer a gossipsub score of
+0.06 after a minute. Neither client's log had a word about a penalty or an error for it.
 
 ### What the runs taught us
 
 - Prysm says goodbye after ten seconds to a peer that has dialed it and doesn't send its
   status. `peer` now sends one, with the genesis as its head.
 - Lighthouse v8.3.3 reads `--libp2p-addresses` and never dials them. `--boot-nodes` does.
+- Nimbus closed the connection right after a status whose head was all zeros, though every
+  stream had worked. `peer` now says the same as the other side's status, if that came
+  first, and Nimbus stays. The reason is likely that Nimbus looks for a head that it doesn't
+  know, and `peer` serves no blocks.

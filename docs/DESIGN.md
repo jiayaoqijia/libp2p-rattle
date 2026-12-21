@@ -12,6 +12,9 @@ specifications. The numbers behind the names are the commits that were read.
 | [Prysm](https://github.com/OffchainLabs/prysm), with go-libp2p | b469a26 | Scores, IWANT |
 | [Teku](https://github.com/Consensys/teku), with jvm-libp2p | 019ea0b | Limits, scores |
 | [Lodestar](https://github.com/ChainSafe/lodestar), with js-libp2p | 02a513b | Limits |
+| [go-mplex](https://github.com/libp2p/go-mplex) | 266d900 | What to do with late and wrong messages |
+| [js-libp2p](https://github.com/libp2p/js-libp2p), its mplex | 8c05200 | The same, as Lodestar has it |
+| [rust-libp2p](https://github.com/libp2p/rust-libp2p), its mplex | 1c9b3ca | The same, and streams that nobody reads |
 | [Nimbus](https://github.com/status-im/nimbus-eth2) | 51b25eb | How a client uses nim-libp2p |
 | [Grandine](https://github.com/grandinetech/grandine) | 3e3cf5f | How a client uses rust-libp2p |
 
@@ -24,20 +27,34 @@ specifications. The numbers behind the names are the commits that were read.
 - **One crate per protocol,** and `p2p_connection` joins them. They can be used apart, for
   example `noise` over something that isn't TCP.
 - **Nothing is configurable that Ethereum doesn't need to be.** One curve for identities, one
-  Noise pattern, one multiplexer.
+  Noise pattern. There are two multiplexers, but which one is used isn't a setting.
 
 ## Connections
 
 - **No round trip more than needed.** With one protocol to propose, multistream-select 1.0
-  allows to send it along with the first bytes after it. We do that for Noise, yamux and
+  allows to send it along with the first bytes after it. We do that for Noise and
   streams with one protocol, as go-libp2p and rust-libp2p can. So a dialed connection is
-  ready after two round trips.
+  ready after two round trips, or after three if the other side has no yamux.
 - **The key's signature is checked before anything else is believed.** If the dialed address
   has a peer id, another key ends the connection. The low-s rule isn't enforced on others,
   since the specification doesn't ask for it, but our signatures keep it.
-- **Yamux instead of mplex.** libp2p has deprecated mplex, which has no flow control for a
-  stream, so that one slow stream stops all or fills the memory. The price is that Nimbus
-  and Lodestar can't be reached over TCP. QUIC will reach them.
+- **Yamux first, then mplex.** Ethereum's specification says that a node with TCP must have
+  mplex and may have yamux, which then comes first. Nimbus and Lodestar only have mplex over
+  TCP. Nothing is sent for yamux before the other side agrees to it, since a node without
+  it would read that as the next proposal.
+- **A stream of mplex that nobody reads is cut off.** libp2p has deprecated mplex, which has
+  no flow control for a stream, so that one slow stream stops all or fills the memory. The
+  specification leaves two ways out: stop the whole connection, or cut the stream off.
+  Lighthouse does the second when it uses mplex, and so do we, once more than the window's
+  size was waiting before the new bytes came. go-libp2p and nim-libp2p wait for five seconds
+  first, which needs a clock.
+- **mplex is as patient as others with what comes late.** Messages for a stream that is
+  unknown or whose half is closed are dropped, as go-libp2p and rust-libp2p do, because they
+  may have been on their way when this side cut it off. A stream that is opened twice, an
+  unknown flag and more than 1 MiB in a message end the connection. One stream too many is
+  refused, as in rust-libp2p, where nim-libp2p ends the connection.
+- **Each stream of mplex gets a number of its own here,** since both sides may use the same
+  one, and `Connection` promises that one number is one stream.
 - **Windows are opened at half**, as nim-libp2p and others do: an update for each read would
   double the frames, and one at the end would make the sender wait.
 - **Streams have limits**: a number of open ones, 256 that aren't accepted, and a window for
@@ -93,8 +110,8 @@ hundred or so peers that clients have.
 
 ## Open
 
-- **QUIC**, which Nimbus and Lodestar need, and which consensus clients prefer. It needs TLS
-  1.3 with libp2p's certificate extension.
+- **QUIC**, which consensus clients prefer. It needs TLS 1.3 with libp2p's certificate
+  extension.
 - **Early choice of the multiplexer** inside of Noise, which saves a round trip.
 - **Peer exchange** isn't used. Ethereum's clients find peers with discv5.
 - **gossipsub 1.3** and partial messages, for columns.

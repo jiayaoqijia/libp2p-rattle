@@ -1,7 +1,7 @@
 #!/bin/sh
-# Prints the multiaddresses of the consensus nodes in the enclave `libp2p`, or only of
-# those with this name: addresses.sh prysm
-docker ps --filter label=com.kurtosistech.enclave-name=libp2p --format '{{.Names}}' |
+# Prints the multiaddresses of the consensus nodes in the enclave `libp2p`, or the one that
+# ENCLAVE names, or only of those with this name: addresses.sh prysm
+docker ps --filter "label=com.kurtosistech.enclave-name=${ENCLAVE:-libp2p}" --format '{{.Names}}' |
     grep -E "^cl-[0-9]+-${1:-}" | sort | while read -r container; do
     ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$container")
     http=4000 tcp=9000

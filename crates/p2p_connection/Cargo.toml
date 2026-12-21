@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+mplex = { path = "../mplex" }
 multistream = { path = "../multistream" }
 noise = { path = "../noise" }
 p2p_address = { path = "../p2p_address" }

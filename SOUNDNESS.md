@@ -11,7 +11,7 @@ What is proved is less: *no input makes it panic, run forever or have undefined 
 
 | Code | Claim | Where it is made |
 |---|---|---|
-| All 16 crates in `crates/` | No function panics, and each one ends, whatever its input | `#![total]` in `src/total.rt`, or in `src/lib.rt` for the cipher |
+| All 17 crates in `crates/` | No function panics, and each one ends, whatever its input | `#![total]` in `src/total.rt`, or in `src/lib.rt` for the cipher |
 | The programs `bin/peer` and `tests/vectors` | They never panic, whatever comes from the network, the arguments and the files | `#![never_panics]` in `src/never_panics.rt` |
 | `chacha`, `poly1305`, `chacha20_poly1305` | They compute what RFC 8439 defines, as written down in `specs/` | `ensures` in `src/lib.rt` |
 
@@ -31,7 +31,7 @@ grep -L '^#!\[total\]' crates/*/src/total.rt crates/*/src/lib.rt
 
 | Property | What there is instead |
 |---|---|
-| The protocols are right: Noise, yamux, multistream-select, identify, gossipsub | Public vectors, the examples of the specifications, and runs with [Lighthouse, Prysm and Teku](docs/TESTS.md#a-private-network) |
+| The protocols are right: Noise, yamux, mplex, multistream-select, identify, gossipsub | Public vectors, the examples of the specifications, and runs with [five clients](docs/TESTS.md#a-private-network) |
 | Nobody can pose as another node, or read a connection | Tests with wrong keys, signatures and changed bytes. The handshake as a whole has no proof. |
 | secp256k1, X25519 and SHA-256 compute the right thing | Vectors. The arithmetic of X25519 wraps in case of an overflow, so it can't panic. That it never does wrap is argued in a comment, and not proved. |
 | What a peer can make a node keep | Limits in the code, and tests of some. Nothing proves a bound, and a program that runs out of memory stops. |
@@ -53,6 +53,8 @@ grep -L '^#!\[total\]' crates/*/src/total.rt crates/*/src/lib.rt
 - **Limits.** Close connections that don't finish the handshake, and those above the number
   that you want. Look at `waiting` before you send more on a stream: what a slow peer doesn't
   take is kept, without a limit. `bin/peer` cuts off peers with more than 32 MiB waiting.
+  With mplex, `waiting` only knows of what `take_output` hasn't given yet, so count what
+  waits for the socket too.
 
 "Never panics" isn't "right". Where a sum or an index couldn't be shown to be fine, the code
 gives an error, or goes on with a limit. That is meant for cases that can't come up, but

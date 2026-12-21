@@ -7,6 +7,7 @@ members = [
     "crates/chacha20_poly1305",
     "crates/gossipsub",
     "crates/identify",
+    "crates/mplex",
     "crates/multistream",
     "crates/noise",
     "crates/p2p_*",

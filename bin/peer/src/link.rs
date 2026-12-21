@@ -70,6 +70,8 @@ pub struct Link {
     gossips: bool,
     /// The digest of the fork that this side has told the other.
     pub digest: Option<[u8; 4]>,
+    /// The other side's status, if it has sent one, and the protocol that it used.
+    status: Option<(Vec<u8>, Vec<u8>)>,
     pub error: Option<String>,
 }
 
@@ -120,6 +122,7 @@ impl Link {
             output: Vec::new(),
             gossips: false,
             digest: None,
+            status: None,
             error: None,
         })
     }
@@ -200,7 +203,7 @@ impl Link {
                 let reason = match error {
                     p2p_connection::ConnectionError::Protocol => "no common protocol",
                     p2p_connection::ConnectionError::Noise(_) => "the encryption failed",
-                    p2p_connection::ConnectionError::Yamux => "yamux's rules were broken",
+                    p2p_connection::ConnectionError::Yamux => "the multiplexer's rules were broken",
                     p2p_connection::ConnectionError::Closed => "closed",
                 };
                 self.fail(reason);
@@ -281,8 +284,13 @@ impl Link {
             return;
         }
         if role == Role::Status {
-            let digest = self.digest.unwrap_or([0; 4]);
-            self.connection.send(id, &make_status(&digest, &protocol));
+            // This side has no chain. So it says the same as the other one, as in its answers,
+            // or else a node may ask for a head that nobody has.
+            let text = match &self.status {
+                Some((known, text)) if *known == protocol => text.clone(),
+                _ => make_status(&self.digest.unwrap_or([0; 4]), &protocol),
+            };
+            self.connection.send(id, &text);
             self.connection.finish(id);
         }
         self.streams.push(Stream {
@@ -362,6 +370,9 @@ impl Link {
         if stream.role == Role::Request {
             if let Some(answer) = respond(&stream.protocol, &stream.input) {
                 self.connection.send(id, &answer);
+            }
+            if stream.protocol == STATUS[0] || stream.protocol == STATUS[1] {
+                self.status = Some((stream.protocol.clone(), stream.input.clone()));
             }
             news.push(News::Answered(stream.protocol));
         }

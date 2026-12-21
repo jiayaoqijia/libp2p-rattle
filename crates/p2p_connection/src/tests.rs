@@ -40,6 +40,14 @@ fn both(expected: Option<PeerId>) -> (Connection, Connection) {
     (first.ok().unwrap(), second.ok().unwrap())
 }
 
+/// The same with a side that only speaks mplex, which is the one that dials or the other.
+fn both_with_mplex(is_first: bool) -> (Connection, Connection) {
+    let (mut first, mut second) = both(None);
+    let only = if is_first { &mut first } else { &mut second };
+    only.multiplexers = vec![MPLEX.to_vec()];
+    (first, second)
+}
+
 /// Carries bytes between two connections, `step` at a time, until both are quiet.
 fn carry(
     first: &mut Connection,
@@ -103,6 +111,208 @@ fn from_the_first_byte_to_a_stream() {
         );
         assert!(!first.send(id, b"x") && !second.send(id, b"x"));
     }
+}
+
+/// The stream that was opened for a protocol, and whether this side did it.
+fn find_opened(events: &[Event], name: &[u8]) -> (u32, bool) {
+    for event in events {
+        match event {
+            Event::Opened {
+                stream,
+                protocol,
+                ours,
+            } if protocol == name => return (*stream, *ours),
+            _ => {}
+        }
+    }
+    panic!("no such stream");
+}
+
+/// All that a connection does, with a node that has no yamux. The two sides have ids of
+/// their own for a stream.
+#[test]
+fn a_side_with_only_mplex() {
+    for round in 0..8 {
+        let (step, is_first) = ([1, 7, 100, 100_000][round / 2], round % 2 == 0);
+        let (mut first, mut second) = both_with_mplex(is_first);
+        let (at_first, at_second) = carry(&mut first, &mut second, step).unwrap();
+        assert!(at_first == [Event::Secured(*identity(2).public()), Event::Ready]);
+        assert!(at_second == [Event::Secured(*identity(1).public()), Event::Ready]);
+        // Both open a stream at the same time.
+        let ours = first.open(names(&["/echo"])).unwrap();
+        let theirs = second.open(names(&["/new", "/other"])).unwrap();
+        assert!(first.send(ours, b"hello") && !second.send(theirs, b"early"));
+        assert!(first.waiting(ours) > 5);
+        first.finish(ours);
+        let (at_first, at_second) = carry(&mut first, &mut second, step).unwrap();
+        let (other_at_first, is_ours) = find_opened(&at_first, b"/other");
+        assert!(!is_ours && find_opened(&at_first, b"/echo") == (ours, true));
+        let (echo_at_second, is_ours) = find_opened(&at_second, b"/echo");
+        assert!(!is_ours && find_opened(&at_second, b"/other") == (theirs, true));
+        let mut text = Vec::new();
+        for event in &at_second {
+            if let Event::Data(id, data) = event {
+                assert_eq!(*id, echo_at_second);
+                text.extend_from_slice(data);
+            }
+        }
+        assert_eq!(text, b"hello");
+        assert!(at_second.contains(&Event::Finished(echo_at_second)));
+        // The answer on the half that is still open, and the end of the other stream.
+        assert!(second.send(echo_at_second, b"hello yourself"));
+        second.finish(echo_at_second);
+        second.reset(theirs);
+        let (at_first, _) = carry(&mut first, &mut second, 100_000).unwrap();
+        assert!(
+            at_first
+                == [
+                    Event::Data(ours, b"hello yourself".to_vec()),
+                    Event::Finished(ours),
+                    Event::Reset(other_at_first),
+                ]
+        );
+        assert!(!first.send(ours, b"x") && !second.send(echo_at_second, b"x"));
+        let id = first.open(names(&["/new", "/newer"])).unwrap();
+        let (at_first, at_second) = carry(&mut first, &mut second, step).unwrap();
+        assert!(at_first == [Event::Refused(id)] && at_second.is_empty());
+        // There are no words for this.
+        first.go_away(0);
+        assert!(first.take_output().is_empty());
+    }
+}
+
+/// With mplex, a stream whose bytes nobody uses is cut off once the window is full.
+#[test]
+fn bytes_that_nobody_uses() {
+    let (mut first, mut second) = both_with_mplex(true);
+    carry(&mut first, &mut second, 100_000).unwrap();
+    let id = first.open(names(&["/echo"])).unwrap();
+    let mut got = 0;
+    for round in 0..40 {
+        assert!(first.send(id, &[7; 100_000]), "{round}");
+        let (at_first, at_second) = carry(&mut first, &mut second, 1 << 20).unwrap();
+        let mut is_cut = false;
+        for event in at_second {
+            match event {
+                Event::Data(id, data) => {
+                    got += data.len();
+                    if round < 20 {
+                        second.consumed(id, data.len());
+                    }
+                }
+                Event::Reset(_) => is_cut = true,
+                _ => {}
+            }
+        }
+        if is_cut {
+            assert!(at_first == [Event::Reset(id)]);
+            // 2 MB were used, and more than 1 MiB came after them.
+            assert_eq!((round, got), (31, 3_100_000));
+            return;
+        }
+    }
+    panic!("the stream was never cut off");
+}
+
+/// The bytes inside of the encryption, seen by a node that refuses yamux. It would take
+/// everything that is sent too early for the next proposal.
+#[test]
+fn a_node_that_refuses_yamux() {
+    for has_mplex in [true, false] {
+        let mut node =
+            Connection::dial(&identity(1), None, &entropy(10), Vec::new(), CONFIG).unwrap();
+        let mut opening = noise::Opening::listen(&identity(2), &entropy(20)).unwrap();
+        // The node proposes Noise and starts it at once.
+        let start = node.take_output();
+        let mut wire = b"\x13/multistream/1.0.0\n\x07/noise\n".to_vec();
+        assert!(start.starts_with(&wire));
+        assert!(opening.receive(&start[28..], &mut wire).unwrap().is_none());
+        assert_eq!(node.receive(&wire).unwrap().len(), 1);
+        // Its part of the handshake has its length before it.
+        let sent = node.take_output();
+        let size = 2 + u16::from_be_bytes([sent[0], sent[1]]) as usize;
+        let mut none = Vec::new();
+        let mut session = opening.receive(&sent[..size], &mut none).unwrap().unwrap();
+        let mut text = Vec::new();
+        session.receive(&sent[size..], &mut text).unwrap();
+        assert_eq!(text, b"\x13/multistream/1.0.0\n\x0d/yamux/1.0.0\n");
+        node.go_away(0);
+        assert!(!node.is_ready() && node.open(names(&["/echo"])).is_none());
+        assert!(node.take_output().is_empty());
+
+        let mut say = |node: &mut Connection, words: &[u8]| {
+            let (mut wire, mut text) = (Vec::new(), Vec::new());
+            session.send(words, &mut wire).unwrap();
+            let result = node.receive(&wire);
+            session.receive(&node.take_output(), &mut text).unwrap();
+            (result, text)
+        };
+        let (result, text) = say(&mut node, b"\x13/multistream/1.0.0\n\x03na\n");
+        assert!(result.unwrap().is_empty() && !node.is_ready());
+        assert_eq!(text, b"\x0d/mplex/6.7.0\n");
+        if has_mplex {
+            // The answer has a stream right after it.
+            let (result, text) = say(&mut node, b"\x0d/mplex/6.7.0\n\x28\x01x");
+            assert!(result.unwrap() == [Event::Ready] && text.is_empty());
+            node.open(names(&["/echo"])).unwrap();
+            let (_, text) = say(&mut node, b"");
+            assert_eq!(text, b"\x10\0\x12\x1b\x13/multistream/1.0.0\n\x06/echo\n");
+        } else {
+            let (result, text) = say(&mut node, b"\x03na\n");
+            assert_eq!(result.err(), Some(ConnectionError::Protocol));
+            assert!(text.is_empty() && !node.is_ready());
+        }
+    }
+}
+
+/// The handshake with a listening node, up to what is sent last, after which comes what is
+/// inside of the encryption.
+fn dial_by_hand(node: &mut Connection) -> (noise::Session, Vec<u8>) {
+    let mut wire = b"\x13/multistream/1.0.0\n\x07/noise\n".to_vec();
+    let mut opening = noise::Opening::dial(&identity(1), None, &entropy(10), &mut wire).unwrap();
+    node.receive(&wire).unwrap();
+    // The node's answer to the choice of Noise comes before its part of the handshake.
+    let answer = node.take_output();
+    wire.clear();
+    let session = opening.receive(&answer[28..], &mut wire).unwrap().unwrap();
+    (session, wire)
+}
+
+/// If both sides speak both, yamux wins. One that dials for mplex alone gets it at once.
+#[test]
+fn which_multiplexer_is_taken() {
+    let talk = |node: &mut Connection, proposals: &[u8]| {
+        let (mut session, mut wire) = dial_by_hand(node);
+        session.send(proposals, &mut wire).unwrap();
+        let events = node.receive(&wire);
+        let mut text = Vec::new();
+        session.receive(&node.take_output(), &mut text).unwrap();
+        (events, text)
+    };
+    let listen =
+        || Connection::listen(&identity(2), &entropy(20), names(&["/echo"]), CONFIG).unwrap();
+    let (events, text) = talk(&mut listen(), b"\x13/multistream/1.0.0\n\x0d/yamux/1.0.0\n");
+    assert!(events.unwrap().len() == 2);
+    assert_eq!(text, b"\x13/multistream/1.0.0\n\x0d/yamux/1.0.0\n");
+    // A stream comes along, and is answered.
+    let proposals = b"\x13/multistream/1.0.0\n\x0d/mplex/6.7.0\n\
+        \0\x010\x02\x1b\x13/multistream/1.0.0\n\x06/echo\n";
+    let (events, text) = talk(&mut listen(), proposals);
+    let opened = Event::Opened {
+        stream: 1,
+        protocol: b"/echo".to_vec(),
+        ours: false,
+    };
+    assert!(events.unwrap()[1..] == [Event::Ready, opened]);
+    let answer = b"\x13/multistream/1.0.0\n\x0d/mplex/6.7.0\n\
+        \x01\x1b\x13/multistream/1.0.0\n\x06/echo\n";
+    assert_eq!(text, answer);
+    let (events, text) = talk(
+        &mut listen(),
+        b"\x13/multistream/1.0.0\n\x06/spdy\n\x06/spdz\n",
+    );
+    assert_eq!(events.unwrap().len(), 1);
+    assert_eq!(text, b"\x13/multistream/1.0.0\n\x03na\n\x03na\n");
 }
 
 #[test]
@@ -215,14 +425,7 @@ fn a_hostile_node_with_a_key() {
     for round in 0..1000 {
         let accepts = names(&["/echo", "/other"]);
         let mut node = Connection::listen(&identity(2), &entropy(20), accepts, CONFIG).unwrap();
-        let mut wire = b"\x13/multistream/1.0.0\n\x07/noise\n".to_vec();
-        let mut opening =
-            noise::Opening::dial(&identity(1), None, &entropy(10), &mut wire).unwrap();
-        node.receive(&wire).unwrap();
-        // The node's answer to the choice of Noise comes before its part of the handshake.
-        let answer = node.take_output();
-        wire.clear();
-        let mut session = opening.receive(&answer[28..], &mut wire).unwrap().unwrap();
+        let (mut session, mut wire) = dial_by_hand(&mut node);
         let mut text = b"\x13/multistream/1.0.0\n\x0d/yamux/1.0.0\n".to_vec();
         if round % 3 > 0 {
             // A stream that is opened as it should be.
@@ -248,6 +451,59 @@ fn a_hostile_node_with_a_key() {
             text.extend_from_slice(&[0, kind, 0, flags, 0, 0, 0]);
             text.push([1, 1, 1, 3, 0, 2][numbers.below(4 + 2 * (round % 2))]);
             text.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            text.extend_from_slice(data);
+        }
+        for _ in 0..numbers.below(3) * (round % 2) {
+            let place = 34 + numbers.below(text.len() - 33);
+            if let Some(byte) = text.get_mut(place) {
+                *byte = numbers.below(256) as u8;
+            }
+        }
+        session.send(&text, &mut wire).unwrap();
+        let mut is_good = true;
+        for piece in wire.chunks(1 + numbers.below(2000)) {
+            match node.receive(piece) {
+                Ok(events) => {
+                    for event in events {
+                        opened += matches!(event, Event::Opened { .. }) as usize;
+                    }
+                }
+                Err(_) => is_good = false,
+            }
+            assert!(node.take_output().len() < 4000);
+        }
+        failed += !is_good as usize;
+    }
+    assert!(
+        failed > 100 && failed < 900 && opened > 100,
+        "{failed} {opened}"
+    );
+}
+
+/// The same with mplex.
+#[test]
+fn a_hostile_node_with_mplex() {
+    let mut numbers = Numbers(6);
+    let (mut failed, mut opened) = (0, 0);
+    for round in 0..1000 {
+        let accepts = names(&["/echo", "/other"]);
+        let mut node = Connection::listen(&identity(2), &entropy(20), accepts, CONFIG).unwrap();
+        let (mut session, mut wire) = dial_by_hand(&mut node);
+        let mut text = b"\x13/multistream/1.0.0\n\x0d/mplex/6.7.0\n".to_vec();
+        if round % 3 > 0 {
+            text.extend_from_slice(b"\x08\0\x0a\x1b\x13/multistream/1.0.0\n\x06/echo\n");
+        }
+        for _ in 0..numbers.below(12) {
+            let data: &[u8] = match numbers.below(6) {
+                0 => b"\x13/multistream/1.0.0\n",
+                1 => b"\x06/echo\n",
+                2 => b"\x05/new\n",
+                3 => b"\xff\xff\xff",
+                _ => b"",
+            };
+            let flag = [2, 2, 0, 1, 3, 4, 5, 6, 7][numbers.below(8 + round % 2)];
+            text.push((numbers.below(6) as u8) << 3 | flag);
+            text.push(data.len() as u8);
             text.extend_from_slice(data);
         }
         for _ in 0..numbers.below(3) * (round % 2) {

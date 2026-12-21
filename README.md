@@ -14,6 +14,7 @@ It is new, nobody has audited it, and it is not ready for a node with something 
 | [`gossipsub`](crates/gossipsub) | Passes on messages in topics: gossipsub 1.0, 1.1 with scores, and 1.2 |
 | [`identify`](crates/identify) | Says what this node speaks, and reads what others say |
 | [`yamux`](crates/yamux) | Many streams on one connection |
+| [`mplex`](crates/mplex) | The same for nodes without yamux |
 | [`noise`](crates/noise) | Encryption, and the proof of who the other side is |
 | [`multistream`](crates/multistream) | Agrees on a protocol |
 | [`p2p_address`](crates/p2p_address) | secp256k1 keys, peer ids and multiaddresses |
@@ -56,9 +57,9 @@ cargo run --release --bin peer -- --topic beacon_block --messages 3 \
     /ip4/172.16.0.15/tcp/9000/p2p/16Uiu2HAmGXnQ..
 ```
 
-It speaks TCP with yamux. Lighthouse and Prysm do too, and Teku with `--Xp2p-yamux-enabled`.
-It can't talk to Nimbus and Lodestar: over TCP they only have mplex, which libp2p has
-deprecated. That will need QUIC. [docs/TESTS.md](docs/TESTS.md) has the runs with each.
+It speaks TCP, with yamux if the other side has it and else with mplex, as Ethereum's
+specification asks for. Nimbus and Lodestar only have mplex there.
+[docs/TESTS.md](docs/TESTS.md) has the runs with each client.
 
 ## Build it
 
@@ -71,7 +72,7 @@ The second one stops if a proof fails. [CONTRIBUTING.md](CONTRIBUTING.md) has mo
 
 ## What is missing
 
-- QUIC, mplex, and other keys than secp256k1.
+- QUIC, and other keys than secp256k1.
 - Peer exchange, and peers with a fixed place in the mesh. Peers that others suggest when
   they leave a mesh are ignored.
 - Time limits and limits on connections. The caller has the clock and the sockets, so it has

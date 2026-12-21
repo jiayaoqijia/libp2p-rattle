@@ -1,0 +1,8 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "x25519",
+    root = "src/total.rt",
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)

@@ -1,0 +1,11 @@
+-- Copyright 2026 The chacha20-rattle and openssl-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- `Rfc` is the standard, and all that the contracts of the public functions mention. `Lemmas` has laws for callers, and
+-- `Lanes` how the code does it.
+
+pub mod Rfc
+pub mod Lanes
+pub mod Lemmas
+pub from Rfc use *
+pub from Lanes use *

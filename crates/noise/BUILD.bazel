@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "noise",
+    root = "src/total.rt",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@rattle//library/std",
+        "//crates/chacha20_poly1305",
+        "//crates/p2p_address",
+        "//crates/p2p_sha256",
+        "//crates/p2p_wire",
+        "//crates/x25519",
+    ],
+)

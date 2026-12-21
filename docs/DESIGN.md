@@ -1,0 +1,100 @@
+# Design
+
+Why things are as they are, and from whom we learned it. All code was written anew from the
+specifications. The numbers behind the names are the commits that were read.
+
+| Project | Read at | What for |
+|---|---|---|
+| [libp2p's specifications](https://github.com/libp2p/specs) | d017f46 | All protocols |
+| [devp2p](https://github.com/ethereum/devp2p), `consensus/beacon.md` | 9a2eb4d | Ethereum's parameters |
+| [nim-libp2p](https://github.com/vacp2p/nim-libp2p) | bf9a2b3 | The smallest complete one, so the reference for size |
+| [Lighthouse](https://github.com/sigp/lighthouse), with rust-libp2p's gossipsub | 57c2abc | Scores |
+| [Prysm](https://github.com/OffchainLabs/prysm), with go-libp2p | b469a26 | Scores, IWANT |
+| [Teku](https://github.com/Consensys/teku), with jvm-libp2p | 019ea0b | Limits, scores |
+| [Lodestar](https://github.com/ChainSafe/lodestar), with js-libp2p | 02a513b | Limits |
+| [Nimbus](https://github.com/status-im/nimbus-eth2) | 51b25eb | How a client uses nim-libp2p |
+| [Grandine](https://github.com/grandinetech/grandine) | 3e3cf5f | How a client uses rust-libp2p |
+
+## Shape
+
+- **No input or output in the crates.** Each one is a state machine: bytes, time and
+  randomness go in, bytes and events come out. That makes them testable without a network,
+  and it is what makes the proofs possible, since a socket or a thread can't be proved to
+  end. The driver is `bin/peer`, with plain blocking threads.
+- **One crate per protocol,** and `p2p_connection` joins them. They can be used apart, for
+  example `noise` over something that isn't TCP.
+- **Nothing is configurable that Ethereum doesn't need to be.** One curve for identities, one
+  Noise pattern, one multiplexer.
+
+## Connections
+
+- **No round trip more than needed.** With one protocol to propose, multistream-select 1.0
+  allows to send it along with the first bytes after it. We do that for Noise, yamux and
+  streams with one protocol, as go-libp2p and rust-libp2p can. So a dialed connection is
+  ready after two round trips.
+- **The key's signature is checked before anything else is believed.** If the dialed address
+  has a peer id, another key ends the connection. The low-s rule isn't enforced on others,
+  since the specification doesn't ask for it, but our signatures keep it.
+- **Yamux instead of mplex.** libp2p has deprecated mplex, which has no flow control for a
+  stream, so that one slow stream stops all or fills the memory. The price is that Nimbus
+  and Lodestar can't be reached over TCP. QUIC will reach them.
+- **Windows are opened at half**, as nim-libp2p and others do: an update for each read would
+  double the frames, and one at the end would make the sender wait.
+- **Streams have limits**: a number of open ones, 256 that aren't accepted, and a window for
+  each, which are what Teku and Lodestar guard their multiplexers with.
+
+## Gossipsub
+
+- **The library's user validates.** A message is an event first, and is passed on only when
+  the verdict comes. That is how all clients run their libraries. The verdicts are the usual
+  three: accept, ignore and reject.
+- **Message ids are a hook,** since Ethereum's depend on whether snappy could decompress the
+  message. Signed messages are refused, as Ethereum's `StrictNoSign` policy says.
+- **The seen messages are kept under a salted hash** (nim-libp2p's idea), so that nobody can
+  choose ids that make the table slow.
+- **A promise for each IWANT** (go-libp2p): one of the ids that we ask for, chosen by chance,
+  has to come within three seconds, or the peer's score falls. More would cost more memory
+  than it helps.
+- **IDONTWANT** (gossipsub 1.2) goes to the mesh for messages of 1000 bytes and
+  more, as soon as they come and before they are validated, which is when it saves most.
+- **Prunes of peers outside of the mesh are ignored, and a backoff is a day at most**
+  (nim-libp2p). Otherwise a peer could fill lists, or lock itself out for years.
+- **A graft during the backoff costs score,** and twice that within the first ten seconds, as
+  the specification says.
+- **Budgets per heartbeat**: 10 IHAVE messages and 5000 ids for each peer, and each message is
+  sent again to the same peer three times at most.
+- **Peers that we dialed have reserved places** (`degree_out`), and every minute the mesh
+  gets better peers if its median score is low, both from gossipsub 1.1. An attacker who
+  dials us many times can't fill the mesh alone.
+- **No flood publishing.** Lighthouse turns it off too. Own messages go to the mesh, and
+  IDONTWANT and gossip do the rest.
+
+## Scores
+
+The five clients agree on the thresholds: gossip -4000, publish -8000 and graylist -16000,
+which is more than nim-libp2p's or go-libp2p's defaults. They differ in the weights. We take
+Lighthouse's formulas, which are published and which Teku shares:
+
+- The positive part of all topics is at most 107.5, and a topic can add at most half of it.
+- Blocks weigh 0.5, one is expected in a slot, and first deliveries count for 20 epochs.
+- An invalid block costs 107.5, two cost four times as much, and 13 in a short time bring a
+  peer under the graylist threshold.
+- Missing deliveries in the mesh cost nothing for now. Lighthouse and others turn that part
+  off or on by topic, and wrong numbers would punish good peers. The code is there.
+- More than 8 peers behind one IP address lose score.
+- Prysm's weight for bad behavior is -15.92, where the formula gives -15.88. Ours is that of
+  the formula. The difference has no effect.
+
+The opportunistic graft threshold is 5, as in most clients. Nimbus has 0.
+
+A score is worked out when it is needed, instead of being kept, so there is one place that
+can be wrong. That costs time for each peer at each heartbeat, which is little up to the
+hundred or so peers that clients have.
+
+## Open
+
+- **QUIC**, which Nimbus and Lodestar need, and which consensus clients prefer. It needs TLS
+  1.3 with libp2p's certificate extension.
+- **Early choice of the multiplexer** inside of Noise, which saves a round trip.
+- **Peer exchange** isn't used. Ethereum's clients find peers with discv5.
+- **gossipsub 1.3** and partial messages, for columns.

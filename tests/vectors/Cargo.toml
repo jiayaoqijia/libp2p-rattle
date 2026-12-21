@@ -1,0 +1,13 @@
+[package]
+name = "vectors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chacha20_poly1305 = { path = "../../crates/chacha20_poly1305" }
+noise = { path = "../../crates/noise" }

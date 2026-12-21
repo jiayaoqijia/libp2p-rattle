@@ -1,0 +1,17 @@
+// Copyright The OpenSSL Project Authors. Licensed under the Apache License 2.0.
+// Modified for Rattle in 2026. The changes are under GPL-3.0-only.
+//
+// The interface follows crypto/chacha/chacha_enc.c. The code is from https://github.com/jiayaoqijia/chacha20-rattle.
+
+//! ChaCha20, proved to be the stream cipher of RFC 8439.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod eight;
+mod state;
+mod two;
+mod vector;
+mod xor;
+
+pub use xor::{ChaCha20_ctr32, chacha20_block};

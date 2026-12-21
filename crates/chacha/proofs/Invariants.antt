@@ -1,0 +1,55 @@
+-- Copyright 2026 The chacha20-rattle and openssl-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.chacha.crate.given use
+    eight-double_rounds-given, eight-xor_blocks-given, two-double_rounds-given, xor-ChaCha20_ctr32-given,
+    xor-xor_bytes-given
+from Rattle.chacha.crate.proofs.Pieces use so_far
+from Rattle.chacha.specs.Rfc use double_rounds, serialize, start
+from Rattle.chacha.specs.Lanes use half, lane_of, state_in, xor_at, xor_blocks
+from native.List use length, take
+from std.Path use ◌≡◌
+
+abbrev pub eight-double_rounds {𝓁} : eight-double_rounds-given {𝓁, _}
+eight-double_rounds = record {
+  loop-i = λ now.
+      (k : ℕ)
+      → double_rounds (now.args.count - now.i) (state_in lane_of now.stirred k)
+        ≡ double_rounds now.args.count (state_in lane_of now.args.s k);
+}
+
+abbrev pub eight-xor_blocks {𝓁} : eight-xor_blocks-given {𝓁, _}
+eight-xor_blocks = record {
+  loop-k = λ now.
+      now.data.old
+      ≡ xor_blocks (λ k. serialize (state_in lane_of now.args.s.now k)) now.args.at now.k now.args.data.old;
+}
+
+abbrev pub two-double_rounds {𝓁} : two-double_rounds-given {𝓁, _}
+two-double_rounds = record {
+  loop-i = λ now.
+      (h : ℕ)
+      → h < 2
+      → double_rounds (now.args.count - now.i) (half now.stirred h) ≡ double_rounds now.args.count (half now.args.s h);
+}
+
+abbrev pub xor-xor_bytes {𝓁} : xor-xor_bytes-given {𝓁, _}
+xor-xor_bytes = record {
+  loop-i = λ now.
+      now.data.old ≡ xor_at now.args.at (take now.i now.args.key.now) now.args.data.old;
+}
+
+-- The first `at` bytes are encrypted. The next one is the first of a block, unless there is none.
+abbrev pub xor-ChaCha20_ctr32 {𝓁} : xor-ChaCha20_ctr32-given {𝓁, _}
+xor-ChaCha20_ctr32 = record {
+  many = λ now.
+      (now.at ≤ length now.args.text.old)
+      × (now.text.old
+        ≡ so_far (start now.args.key.now now.args.iv.now) now.at (64 * now.args.counter) now.args.text.old)
+      × (now.at % 64 ≡ 0);
+  many-measure = λ now. length now.args.text - now.at;
+}

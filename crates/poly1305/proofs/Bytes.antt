@@ -1,0 +1,137 @@
+-- Copyright 2026 The openssl-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Lemmas on bytes: the number that they make, and a buffer that they go into.
+
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.poly1305.specs.Internal use paste
+from Rattle.poly1305.specs.Rfc use number
+from native.Bits use bit_and-eq-zero, bit_or-eq-add
+from native.List use
+    drop, drop-drop, drop-replicate, drop-take, drop_left, length, length-append, length-drop,
+    length-replicate, length-take_of_le, replicate, set, set-eq-take-append-cons-drop, take,
+    take-append-drop, take-take, take_left, take_of_length-le
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Numbers
+
+-- One list after the other, where the first has `size` bytes
+pub one-after : (size : ℕ) (xs ys : List ℕ) → length xs ≡ size →
+    of_little_endian (xs ++ ys) ≡ of_little_endian xs + 256 ^ size * of_little_endian ys
+one-after zero [] ys is = omega
+one-after zero (x ∷ xs) ys is = absurd omega
+one-after (suc size) [] ys is = absurd omega
+one-after (suc size) (x ∷ xs) ys is =
+    ap (λ n. x + 256 * n) (one-after size xs ys omega)
+    ∙ omega only (pow-suc size)
+  where
+    pow-suc : (n : ℕ) → 256 ^ suc n ≡ 256 * 256 ^ n
+    pow-suc n = omega
+
+zeros : (count : ℕ) → of_little_endian (replicate count 0) ≡ 0
+unfolding replicate
+zeros zero = refl
+zeros (suc count) = omega (zeros count)
+
+-- Zeros at the end change nothing.
+pub zeros-after : (xs : List ℕ) (count : ℕ) → of_little_endian (xs ++ replicate count 0) ≡ of_little_endian xs
+zeros-after [] count = zeros count
+zeros-after (x ∷ xs) count = ap (λ n. x + 256 * n) (zeros-after xs count)
+
+-- The two words of 16 bytes
+pub two-words : (bytes : List ℕ) (low high : ℕ) → length bytes ≡ 16 →
+    low ≡ of_little_endian (take 8 (drop 0 bytes)) → high ≡ of_little_endian (take 8 (drop 8 bytes)) →
+    low + high * 2 ^ 64 ≡ of_little_endian bytes
+two-words bytes low high size is_low is_high =
+    let front : length (take 8 bytes) ≡ 8 = length-take_of_le 8 bytes (omega only size) in
+    let back : take 8 (drop 8 bytes) ≡ drop 8 bytes =
+      take_of_length-le (drop 8 bytes) {i = 8} (omega only (size, length-drop 8 bytes)) in
+    omega only (is_low, is_high ∙ ap of_little_endian back,
+      sym (ap of_little_endian (take-append-drop 8 bytes)) ∙ one-after 8 (take 8 bytes) (drop 8 bytes) front)
+
+-- A whole block is its 16 bytes with one bit above them.
+pub whole-block : (bytes : List ℕ) → length bytes ≡ 16 → number bytes ≡ of_little_endian bytes + 2 ^ 128
+whole-block bytes size = omega only (one-after 16 bytes [ 1 ] size)
+
+-- The two words that start at `at`
+pub words-at : (bytes : List ℕ) (at low high : ℕ) → at + 16 ≤ length bytes →
+    low ≡ of_little_endian (take 8 (drop at bytes)) → high ≡ of_little_endian (take 8 (drop (at + 8) bytes)) →
+    low + high * 2 ^ 64 ≡ of_little_endian (take 16 (drop at bytes))
+words-at bytes at low high inside is_low is_high =
+    let from = drop at bytes in
+    two-words (take 16 from) low high
+      (length-take_of_le 16 from (omega only (inside, length-drop at bytes)))
+      (is_low ∙ ap of_little_endian (sym (take-take 8 16 from)))
+      (is_high
+      ∙ ap of_little_endian
+        (ap (take 8) (sym (drop-drop 8 at bytes))
+        ∙ sym (take-take 8 8 (drop 8 from)) ∙ ap (take 8) (sym (drop-take 8 16 from))))
+
+-- `count` bytes don't show what is a multiple of 256 ^ count.
+low_bytes : (count n q : ℕ) → little_endian count (n + 256 ^ count * q) ≡ little_endian count n
+low_bytes zero n q = refl
+low_bytes (suc count) n q =
+    let more = 256 ^ count * q in
+    let is : n + 256 ^ suc count * q ≡ n + 256 * more = omega only in
+    ap (little_endian (suc count)) is
+    ∙ ap₂ (λ byte rest. byte ∷ rest) {x = (n + 256 * more) % 256} {y = n % 256} (omega only)
+        (ap (little_endian count) {x = (n + 256 * more) / 256} {y = n / 256 + more} (omega only)
+        ∙ low_bytes count (n / 256) q)
+
+pub same-bytes : (m n : ℕ) → m % (2 ^ 64) ^ 2 ≡ n % (2 ^ 64) ^ 2 → little_endian 16 m ≡ little_endian 16 n
+same-bytes m n is =
+    let lowest = m % (2 ^ 64) ^ 2 in
+    ap (little_endian 16) {y = lowest + 256 ^ 16 * (m / (2 ^ 64) ^ 2)} (omega only)
+    ∙ low_bytes 16 lowest (m / (2 ^ 64) ^ 2)
+    ∙ sym (low_bytes 16 lowest (n / (2 ^ 64) ^ 2))
+    ∙ ap (little_endian 16) {x = lowest + 256 ^ 16 * (n / (2 ^ 64) ^ 2)} {y = n} (omega only is)
+
+-- The two words of the tag, joined
+pub joined : (low high : ℕ) → low < 2 ^ 64 → high < 2 ^ 64 →
+    bit_or (high * 2 ^ 64 % 2 ^ 128) low ≡ low + high * 2 ^ 64
+joined low high small small2 =
+    bit_or-eq-add (high * 2 ^ 64 % 2 ^ 128) low
+      (bit_and-eq-zero 64 (high * 2 ^ 64 % 2 ^ 128) low (omega only) small)
+    ∙ omega only small2
+
+-- ---- Writing into a buffer
+
+-- What two splits and a copy leave of it
+pub put-is : (old source new a a2 b b2 c2 d d2 : List ℕ) (at size : ℕ) → size ≡ length source →
+    a ≡ take at old → b ≡ drop at old → new ≡ a2 ++ b2 → a2 ≡ a → d ≡ drop size b → b2 ≡ c2 ++ d2 →
+    c2 ≡ source → d2 ≡ d → new ≡ paste at old source
+put-is old source new a a2 b b2 c2 d d2 at size is_size is_a is_b is_new is_a2 is_d is_b2 is_c2 is_d2 =
+    let rest : drop size b ≡ drop (at + length source) old =
+      ap (drop size) is_b ∙ drop-drop size at old ∙ ap (λ n. drop (at + n) old) is_size in
+    cc
+
+pub paste-front : (at : ℕ) (old new : List ℕ) → at + length new ≤ length old →
+    take (at + length new) (paste at old new) ≡ take at old ++ new
+paste-front at old new fits =
+    let size : length (take at old ++ new) ≡ at + length new =
+      omega only (fits, length-append (take at old) new, length-take_of_le at old (omega only fits)) in
+    ap (take (at + length new)) (sym (append_assoc (take at old) new (drop (at + length new) old)))
+    ∙ ap (λ n. take n ((take at old ++ new) ++ drop (at + length new) old)) (sym size)
+    ∙ take_left (take at old ++ new) (drop (at + length new) old)
+
+-- The last block of a message: `left` bytes, 1, and zeros.
+pub padded : (bytes last : List ℕ) (left : ℕ) → length bytes ≡ left → left < 16 →
+    last ≡ paste 0 (replicate 16 0) bytes →
+    set last left 1 ≡ bytes ++ 1 ∷ replicate (15 - left) 0
+padded bytes last left size short is_last =
+    let zeros_left : drop (0 + length bytes) (replicate 16 0) ≡ replicate (16 - left) 0 =
+      drop-replicate (0 + length bytes) 16 0 ∙ ap (λ n. replicate n 0) (omega only size) in
+    let whole : last ≡ bytes ++ replicate (16 - left) 0 = is_last ∙ ap (λ it. bytes ++ it) zeros_left in
+    let long : left < length last =
+      omega only (short, size, ap length whole, length-append bytes (replicate (16 - left) 0),
+        length-replicate {A = ℕ} (16 - left) 0) in
+    set-eq-take-append-cons-drop last left 1 long
+    ∙ ap₂ (λ front back. front ++ 1 ∷ back)
+        (ap₂ take (sym size) whole ∙ take_left bytes (replicate (16 - left) 0))
+        (ap (drop (suc left)) whole
+        ∙ ap (λ n. drop n (bytes ++ replicate (16 - left) 0)) {x = suc left} {y = length bytes + 1} (omega only size)
+        ∙ sym (drop-drop 1 (length bytes) (bytes ++ replicate (16 - left) 0))
+        ∙ ap (drop 1) (drop_left bytes (replicate (16 - left) 0))
+        ∙ drop-replicate 1 (16 - left) 0 ∙ ap (λ n. replicate n 0) (omega only))

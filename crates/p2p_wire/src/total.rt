@@ -1,0 +1,12 @@
+// The crate's root in the builds with proofs, where `lib.rs` can't say this: all
+// functions here end, and none of them panics.
+
+#![dialect(Rust)]
+#![total]
+#![targets("x86_64-linux")]
+
+mod protobuf;
+mod varint;
+
+pub use protobuf::{BadMessage, Field, next_field, put_bytes, put_number};
+pub use varint::{BadVarint, Framed, put_framed, put_varint, read_framed, read_varint};

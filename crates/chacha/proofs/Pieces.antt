@@ -1,0 +1,299 @@
+-- Copyright 2026 The chacha20-rattle and openssl-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Xoring a text piece by piece, each with the right part of the key stream, encrypts it.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.chacha.specs.Rfc use Words, add, block, encrypt, key_byte, serialize
+from Rattle.chacha.specs.Lanes use row_bytes, xor_at, xor_blocks, xor_front
+from Rattle.core.specs.Numbers.Bits use little_endian
+from native.Bits use zero-bit_xor
+from native.List use
+    drop, drop-drop, get_elem?, get_or, get_or-drop, get_or-take, length, length-drop, length-take_of_le, replicate,
+    set, take, take-append-drop, take_of_length-le
+from std.List use List, [], zip_with, ◌++◌, ◌∷◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (from : Words) where
+  -- The text after `at` of its bytes were encrypted, the first of them at `position`
+  unfoldable pub so_far : (at position : ℕ) (text : List ℕ) → List ℕ
+  so_far zero _ text = text
+  so_far (suc _) _ [] = []
+  so_far (suc at) position (byte ∷ text) =
+      bit_xor byte (key_byte from position) ∷ so_far at (suc position) text
+
+  -- `key` is the part of the key stream from `position` on.
+  abbrev pub IsKey : (position : ℕ) (key : List ℕ) → Type 0
+  IsKey position key = (j : ℕ) → j < length key → get_or key j 0 ≡ key_byte from (position + j)
+
+  next : (position k : ℕ) (key : List ℕ) → IsKey position (k ∷ key) → IsKey (suc position) key
+  next position k key is j below =
+      let place : position + suc j ≡ suc position + j = omega in
+      is (suc j) omega ∙ ap (key_byte from) place
+
+  front_step : (key : List ℕ) (position : ℕ) (text : List ℕ)
+      → IsKey position key
+      → xor_front key text ≡ so_far (length key) position text
+  unfolding so_far xor_front
+  front_step [] position text is = refl
+  front_step (k ∷ key) position [] is = refl
+  front_step (k ∷ key) position (x ∷ text) is =
+      let here : position + 0 ≡ position = omega in
+      let first : k ≡ key_byte from position = is 0 omega ∙ ap (key_byte from) here in
+      λ i. bit_xor x (first i) ∷ front_step key (suc position) text (next position k key is) i
+
+  pub step : (at : ℕ) (key : List ℕ) (position : ℕ) (text : List ℕ)
+      → IsKey (position + at) key
+      → xor_at at key (so_far at position text) ≡ so_far (at + length key) position text
+  unfolding so_far xor_at
+  step zero key position text is =
+      let here : position + 0 ≡ position = omega in
+      let all : length key ≡ 0 + length key = omega in
+      front_step key position text (λ j below. is j below ∙ ap (λ p. key_byte from (p + j)) here)
+      ∙ ap (λ n. so_far n position text) all
+  step (suc at) key position [] is =
+      let all : suc (at + length key) ≡ suc at + length key = omega in ap (λ n. so_far n position []) all
+  step (suc at) key position (x ∷ text) is =
+      let all : suc (at + length key) ≡ suc at + length key = omega in
+      let here : position + suc at ≡ suc position + at = omega in
+      ap (λ rest. bit_xor x (key_byte from position) ∷ rest)
+        (step at key (suc position) text λ j below. is j below ∙ ap (λ p. key_byte from (p + j)) here)
+      ∙ ap (λ n. so_far n position (x ∷ text)) all
+
+  pub at_the_end : (at position : ℕ) (text : List ℕ)
+      → length text ≤ at
+      → so_far at position text ≡ encrypt from position text
+  unfolding encrypt so_far
+  at_the_end zero position [] all = refl
+  at_the_end zero position (x ∷ text) all = absurd omega
+  at_the_end (suc at) position [] all = refl
+  at_the_end (suc at) position (x ∷ text) all =
+      ap (λ rest. bit_xor x (key_byte from position) ∷ rest) (at_the_end at (suc position) text omega)
+
+  pub length-so_far : (at position : ℕ) (text : List ℕ) → length (so_far at position text) ≡ length text
+  unfolding so_far
+  length-so_far zero position text = refl
+  length-so_far (suc at) position [] = refl
+  length-so_far (suc at) position (x ∷ text) = ap suc (length-so_far at (suc position) text)
+
+  pub length-block : (count : ℕ) → length (block from count) ≡ 64
+  unfolding serialize
+  length-block count = refl
+
+  -- Some bytes of a block, from `skip` on, are the key stream there.
+  pub part_is_key : (count skip size position : ℕ)
+      → skip + size ≤ 64
+      → position ≡ 64 * count + skip
+      → IsKey position (take size (drop skip (block from count)))
+  part_is_key count skip size position fits is j below =
+      let whole = block from count in
+      let long : size ≤ length (drop skip whole) = omega (length-drop skip whole, length-block count) in
+      let inside : j < size = omega (length-take_of_le size (drop skip whole) long, below) in
+      let which : count ≡ (position + j) / 64 = omega only (is, inside, fits) in
+      let place : skip + j ≡ (position + j) % 64 = omega only (is, inside, fits) in
+      get_or-take size (drop skip whole) j 0 inside
+      ∙ get_or-drop skip whole j 0
+      ∙ λ i. get_or (block from (which i)) (place i) 0
+
+  -- ---- The steps of the code, where `text` is the whole piece and starts at `position`
+
+  -- The first bytes of a block, from a place where one starts. `size` is 64 for a whole block.
+  pub next_bytes : (at size position : ℕ) (text : List ℕ)
+      → size ≤ 64
+      → (position + at) % 64 ≡ 0
+      → xor_at at (take size (block from ((position + at) / 64))) (so_far at position text)
+        ≡ so_far (at + size) position text
+  next_bytes at size position text fits starts =
+      let count = (position + at) / 64 in
+      let long : length (take size (block from count)) ≡ size =
+        length-take_of_le size (block from count) (omega (length-block count, fits)) in
+      let place : position + at ≡ 64 * count + 0 = omega in
+      let inside : 0 + size ≤ 64 = omega in
+      step at (take size (block from count)) position text
+        (part_is_key count 0 size (position + at) inside place)
+      ∙ ap (λ n. so_far (at + n) position text) long
+
+  -- Some blocks, one after the other
+  pub next_blocks : (at count position : ℕ) (text : List ℕ) (block_at : ℕ → List ℕ)
+      → (position + at) % 64 ≡ 0
+      → ((k : ℕ) → k < count → block_at k ≡ block from ((position + at) / 64 + k))
+      → xor_blocks block_at at count (so_far at position text) ≡ so_far (at + 64 * count) position text
+  unfolding xor_blocks
+  next_blocks at zero position text block_at starts is =
+      let here : at ≡ at + 64 * 0 = omega in ap (λ n. so_far n position text) here
+  next_blocks at (suc n) position text block_at starts is =
+      let there = at + 64 * n in
+      let begins : (position + there) % 64 ≡ 0 = omega only starts in
+      let count : (position + at) / 64 + n ≡ (position + there) / 64 = omega only starts in
+      let all : there + 64 ≡ at + 64 * suc n = omega in
+      let whole : block from ((position + there) / 64)
+          ≡ take 64 (block from ((position + there) / 64)) =
+        sym (take_of_length-le (block from ((position + there) / 64)) {i = 64}
+          (omega (length-block ((position + there) / 64)))) in
+      (λ i. xor_at there ((is n omega ∙ ap (block from) count ∙ whole) i)
+        (next_blocks at n position text block_at starts (λ k below. is k omega) i))
+      ∙ next_bytes there 64 position text omega begins ∙ ap (λ m. so_far m position text) all
+
+  -- Before the last block, from `at` on: `text` is encrypted up to there, and `bytes` is that block.
+  abbrev pub IsLast : (at position : ℕ) (old text bytes : List ℕ) → Type 0
+  IsLast at position old text bytes =
+      (at ≤ length old)
+      × (length old ≤ at + 64)
+      × ((position + at) % 64 ≡ 0)
+      × (text ≡ so_far at position old)
+      × (bytes ≡ block from ((position + at) / 64))
+
+  pub one_before : (at position : ℕ) (old text first second : List ℕ)
+      → at + 64 < length old
+      → length old ≤ at + 128
+      → position + length old ≤ 64 * 2 ^ 32
+      → (position + at) % 64 ≡ 0
+      → first ≡ block from ((position + at) / 64)
+      → second ≡ block from (add ((position + at) / 64) 1)
+      → text ≡ xor_at at first (so_far at position old)
+      → IsLast (at + 64) position old text second
+  one_before at position old text first second inside few fits starts is_first is_second is =
+      let whole = block from ((position + at) / 64) in
+      let all : whole ≡ take 64 whole =
+        sym (take_of_length-le whole {i = 64} (omega (length-block ((position + at) / 64)))) in
+      let after : add ((position + at) / 64) 1 ≡ (position + (at + 64)) / 64 = omega only (inside, fits, starts) in
+      (omega, omega, omega only starts,
+       is ∙ ap (λ key. xor_at at key (so_far at position old)) (is_first ∙ all)
+       ∙ next_bytes at 64 position old omega starts,
+       is_second ∙ ap (block from) after)
+
+  pub last_text : (at position size : ℕ) (old text bytes : List ℕ)
+      → IsLast at position old text bytes
+      → at + size ≡ length old
+      → xor_at at (take size bytes) text ≡ encrypt from position old
+  last_text at position size old text bytes (inside, few, starts, is, is_bytes) all =
+      (λ i. xor_at at (take size (is_bytes i)) (is i)) ∙ next_bytes at size position old omega starts
+      ∙ at_the_end (at + size) position old omega
+
+-- ---- Bytes of the text in place
+
+-- The code takes 32 bytes out, xors them, and puts them back.
+pub put_back : (at size : ℕ) (key text : List ℕ)
+    → length key ≡ size
+    → at + size ≤ length text
+    → take at text ++ zip_with bit_xor (take size (drop at text)) key ++ drop size (drop at text) ≡ xor_at at key text
+unfolding xor_at xor_front zip_with
+put_back zero size key text same inside = in_front size key text same inside
+  where
+    in_front : (size : ℕ) (key text : List ℕ)
+        → length key ≡ size
+        → 0 + size ≤ length text
+        → zip_with bit_xor (take size text) key ++ drop size text ≡ xor_front key text
+    in_front zero [] text same inside = refl
+    in_front zero (k ∷ key) text same inside = absurd omega
+    in_front (suc size) [] text same inside = absurd omega
+    in_front (suc size) (k ∷ key) [] same inside = absurd omega
+    in_front (suc size) (k ∷ key) (x ∷ text) same inside =
+        ap (λ rest. bit_xor x k ∷ rest) (in_front size key text omega omega)
+put_back (suc at) size key [] same inside = absurd omega
+put_back (suc at) size key (x ∷ text) same inside = ap (λ rest. x ∷ rest) (put_back at size key text same omega)
+
+pub put_back_at : (at : ℕ) (key text : List ℕ)
+    → length key ≡ 32
+    → at + 32 ≤ length text
+    → take at text ++ zip_with bit_xor (take 32 (drop at text)) key ++ drop (at + 32) text ≡ xor_at at key text
+put_back_at at key text same inside =
+    ap (λ rest. take at text ++ zip_with bit_xor (take 32 (drop at text)) key ++ rest) (sym (drop-drop 32 at text))
+    ∙ put_back at 32 key text same inside
+
+-- The bytes of a vector are those of its words, one after the other.
+pub bytes_in_rows : (words bytes : List ℕ)
+    → length bytes ≡ 4 * length words
+    → ((i : ℕ) → i < length words → take 4 (drop (4 * i) bytes) ≡ little_endian 4 (get_or words i 0))
+    → bytes ≡ row_bytes words
+bytes_in_rows [] [] long each = refl
+bytes_in_rows [] (b ∷ bytes) long each = absurd omega
+bytes_in_rows (w ∷ words) bytes long each =
+    let rest : length (drop 4 bytes) ≡ 4 * length words = omega (length-drop 4 bytes, long) in
+    let later : (i : ℕ)
+        → i < length words
+        → take 4 (drop (4 * i) (drop 4 bytes)) ≡ little_endian 4 (get_or words i 0) = λ i below.
+      let place : 4 + 4 * i ≡ 4 * suc i = omega in
+      ap (take 4) (drop-drop (4 * i) 4 bytes ∙ ap (λ n. drop n bytes) place) ∙ each (suc i) omega in
+    sym (take-append-drop 4 bytes)
+    ∙ λ i. each 0 omega i ++ bytes_in_rows words (drop 4 bytes) rest later i
+
+-- One more byte, at `i` of the key
+abbrev with_next : (at : ℕ) (byte : ℕ) (text : List ℕ) → List ℕ
+with_next at byte text = set text at (bit_xor (get_or text at 0) byte)
+
+front_more : (i : ℕ) (key text : List ℕ)
+    → i < length key
+    → with_next i (get_or key i 0) (xor_front (take i key) text) ≡ xor_front (take (suc i) key) text
+unfolding xor_front
+front_more i [] text in_key = absurd omega
+front_more zero (k ∷ key) [] in_key = refl
+front_more zero (k ∷ key) (x ∷ text) in_key = refl
+front_more (suc i) (k ∷ key) [] in_key = refl
+front_more (suc i) (k ∷ key) (x ∷ text) in_key = ap (λ rest. bit_xor x k ∷ rest) (front_more i key text omega)
+
+pub one_more : (at i : ℕ) (key text : List ℕ)
+    → i < length key
+    → with_next (at + i) (get_or key i 0) (xor_at at (take i key) text) ≡ xor_at at (take (suc i) key) text
+unfolding xor_at
+one_more zero i key text in_key =
+    let here : 0 + i ≡ i = omega in
+    ap (λ n. with_next n (get_or key i 0) (xor_front (take i key) text)) here ∙ front_more i key text in_key
+one_more (suc at) i key [] in_key = refl
+one_more (suc at) i key (x ∷ text) in_key =
+    let here : suc at + i ≡ suc (at + i) = omega in
+    ap (λ n. with_next n (get_or key i 0) (x ∷ xor_at at (take i key) text)) here
+    ∙ ap (λ rest. x ∷ rest) (one_more at i key text in_key)
+
+-- What an index gives, as the specs say it
+pub got : (xs : List ℕ) (i x : ℕ) → get_elem? xs i ≡ some x → get_or xs i 0 ≡ x
+got [] i x is = absurd (none-ne-some x is)
+got (y ∷ xs) zero x is = some-injective y x is
+got (y ∷ xs) (suc i) x is = got xs i x is
+
+pub nothing_yet : (at : ℕ) (text : List ℕ) → xor_at at [] text ≡ text
+unfolding xor_at xor_front
+nothing_yet zero text = refl
+nothing_yet (suc at) [] = refl
+nothing_yet (suc at) (x ∷ text) = ap (λ rest. x ∷ rest) (nothing_yet at text)
+
+pub length-xor_at : (at : ℕ) (key text : List ℕ) → length (xor_at at key text) ≡ length text
+unfolding xor_at xor_front
+length-xor_at zero key text = in_front key text
+  where
+    in_front : (key text : List ℕ) → length (xor_front key text) ≡ length text
+    in_front [] text = refl
+    in_front (k ∷ key) [] = refl
+    in_front (k ∷ key) (x ∷ text) = ap suc (in_front key text)
+length-xor_at (suc at) key [] = refl
+length-xor_at (suc at) key (x ∷ text) = ap suc (length-xor_at at key text)
+
+-- The code xors a block in two halves.
+pub in_two : (at size : ℕ) (key text : List ℕ)
+    → xor_at (at + size) (drop size key) (xor_at at (take size key) text) ≡ xor_at at key text
+unfolding xor_at xor_front
+in_two zero size key text =
+    let here : 0 + size ≡ size = omega in
+    ap (λ n. xor_at n (drop size key) (xor_front (take size key) text)) here ∙ in_front size key text
+  where
+    in_front : (size : ℕ) (key text : List ℕ)
+        → xor_at size (drop size key) (xor_front (take size key) text) ≡ xor_front key text
+    in_front zero key text = refl
+    in_front (suc size) [] text = nothing_yet (suc size) text
+    in_front (suc size) (k ∷ key) [] = refl
+    in_front (suc size) (k ∷ key) (x ∷ text) = ap (λ rest. bit_xor x k ∷ rest) (in_front size key text)
+in_two (suc at) size key [] =
+    let here : suc at + size ≡ suc (at + size) = omega in ap (λ n. xor_at n (drop size key) []) here
+in_two (suc at) size key (x ∷ text) =
+    let here : suc at + size ≡ suc (at + size) = omega in
+    ap (λ n. xor_at n (drop size key) (x ∷ xor_at at (take size key) text)) here
+    ∙ ap (λ rest. x ∷ rest) (in_two at size key text)
+
+-- Xored with zeros, a block is itself.
+pub into_zeros : (key : List ℕ) (count : ℕ) → length key ≡ count → xor_at 0 key (replicate count 0) ≡ key
+unfolding replicate xor_at xor_front
+into_zeros [] zero long = refl
+into_zeros [] (suc count) long = absurd omega
+into_zeros (k ∷ key) zero long = absurd omega
+into_zeros (k ∷ key) (suc count) long = λ i. zero-bit_xor k i ∷ into_zeros key count omega i

@@ -1,0 +1,51 @@
+-- Copyright 2026 The chacha20-rattle and openssl-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Laws for proofs about programs that use the cipher.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.chacha.specs.Rfc use Words, encrypt, key_byte
+from native.Bits use bit_xor_cancel_right
+from native.List use get_or, length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- The cut between two pieces makes no difference.
+pub encrypt-append : (from : Words) (position : ℕ) (xs ys : List ℕ)
+    → encrypt from position (xs ++ ys)
+      ≡ encrypt from position xs ++ encrypt from (position + length xs) ys
+unfolding encrypt
+encrypt-append from position [] ys =
+    let place : position ≡ position + 0 = omega in ap (λ p. encrypt from p ys) place
+encrypt-append from position (x ∷ xs) ys =
+    let place : suc position + length xs ≡ position + suc (length xs) = omega in
+    ap (λ rest. bit_xor x (key_byte from position) ∷ rest)
+      (encrypt-append from (suc position) xs ys
+        ∙ ap (λ p. encrypt from (suc position) xs ++ encrypt from p ys) place)
+
+-- Decryption is encryption once more.
+pub encrypt-twice : (from : Words) (position : ℕ) (xs : List ℕ)
+    → encrypt from position (encrypt from position xs) ≡ xs
+unfolding encrypt
+encrypt-twice from position [] = refl
+encrypt-twice from position (x ∷ xs) =
+    λ i. bit_xor_cancel_right x (key_byte from position) i ∷ encrypt-twice from (suc position) xs i
+
+-- Each byte depends only on its own place in the key stream.
+pub encrypt-at : (from : Words) (position : ℕ) (xs : List ℕ) (i : ℕ)
+    → i < length xs
+    → get_or (encrypt from position xs) i 0 ≡ bit_xor (get_or xs i 0) (key_byte from (position + i))
+unfolding encrypt
+encrypt-at from position [] i inside = absurd omega
+encrypt-at from position (x ∷ xs) zero inside =
+    let here : position ≡ position + 0 = omega in ap (λ p. bit_xor x (key_byte from p)) here
+encrypt-at from position (x ∷ xs) (suc i) inside =
+    let here : suc position + i ≡ position + suc i = omega in
+    encrypt-at from (suc position) xs i omega
+    ∙ ap (λ p. bit_xor (get_or xs i 0) (key_byte from p)) here
+
+pub length-encrypt : (from : Words) (position : ℕ) (xs : List ℕ)
+    → length (encrypt from position xs) ≡ length xs
+unfolding encrypt
+length-encrypt from position [] = refl
+length-encrypt from position (x ∷ xs) = ap suc (length-encrypt from (suc position) xs)

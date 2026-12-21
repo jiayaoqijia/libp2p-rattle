@@ -1,0 +1,40 @@
+-- Copyright 2026 The openssl-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Two tags are the same if no byte differs.
+
+from Prim.Native.Nat use bit_or, bit_xor, suc, zero, ℕ
+from Rattle.chacha20_poly1305.specs.Rfc use same
+from native.Bits use bit_or-eq-zero_iff, bit_xor-eq-zero_iff
+from native.Bool use eqb
+from native.List use get_elem?, take
+from std.Bool use false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap₂, refl, ◌≡◌
+
+-- `differ` stays 0 as long as the bytes agree.
+pub still-zero : (d x y : ℕ) → eqb (bit_or d (bit_xor x y)) 0 ≡ (eqb d 0 && eqb x y)
+still-zero d x y = grind_qf (bit_or-eq-zero_iff d (bit_xor x y), bit_xor-eq-zero_iff x y)
+
+pub one-more : (a b : List ℕ) (i x y : ℕ) → get_elem? a i ≡ some x → get_elem? b i ≡ some y →
+    (same (take i a) (take i b) && eqb x y) ≡ same (take (suc i) a) (take (suc i) b)
+unfolding same
+one-more [] b i x y at_a at_b = absurd (none-ne-some x at_a)
+one-more (p ∷ a) [] i x y at_a at_b = absurd (none-ne-some y at_b)
+one-more (p ∷ a) (q ∷ b) zero x y at_a at_b = grind_qf (some-injective p x at_a, some-injective q y at_b)
+one-more (p ∷ a) (q ∷ b) (suc i) x y at_a at_b = grind_qf (one-more a b i x y at_a at_b)
+
+pub same-self : (l : List ℕ) → same l l ≡ true
+unfolding same
+same-self [] = refl
+same-self (x ∷ l) = grind_qf (same-self l)
+
+-- The comparison of the definition is equality.
+pub same-is : (a b : List ℕ) → same a b ≡ true → a ≡ b
+unfolding same
+same-is [] [] is = refl
+same-is [] (y ∷ b) is = absurd (false≢true is)
+same-is (x ∷ a) [] is = absurd (false≢true is)
+same-is (x ∷ a) (y ∷ b) is =
+    ap₂ (λ p l. p ∷ l) (grind_qf is) (same-is a b (grind_qf is))

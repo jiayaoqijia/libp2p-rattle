@@ -1,0 +1,156 @@
+// Copyright 2026 The openssl-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The AEAD ChaCha20-Poly1305, proved to compute what RFC 8439 defines.
+//!
+//! This does the work of OpenSSL's `EVP_chacha20_poly1305`, for a whole message in place, with an IV of 12 bytes and a
+//! tag of 16. `specs/Rfc.antt` is sections 2.6 and 2.8 of the RFC, in AnTT. Nothing here panics, and everything ends.
+//!
+//! **Never use an IV twice with the same key.** Whoever sees two such messages learns the XOR of their texts, and can
+//! work out how to forge tags for that key and IV. Nothing here checks that. An IV that counts the messages of a key
+//! is safe.
+//!
+//! In this source, branches and memory accesses depend only on lengths, and on whether the tag is right. Nothing is
+//! proved or measured about timing, and a compiler may add branches.
+
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from Rattle.core.specs.Numbers.Bits use little_endian };
+ghost { from native.Bool use leb };
+ghost { from native.List use length, replicate };
+ghost { from std.Option use none, some };
+
+use chacha::ChaCha20_ctr32;
+use chacha::chacha20_block;
+use poly1305::Poly1305_Final;
+use poly1305::Poly1305_Init;
+use poly1305::Poly1305_Update;
+
+/// The most bytes that a text may have, nearly 256 GiB
+pub const CHACHA20_POLY1305_MAX: usize = 64 * 0xffffffff;
+
+/// Why a message was refused.
+#[derive(Clone, Copy)]
+pub enum CHACHA20_POLY1305_ERROR {
+    /// The text has more than `CHACHA20_POLY1305_MAX` bytes.
+    Length,
+    /// The tag is not the one of this message.
+    Tag,
+}
+
+/// Whether a text may have `len` bytes. `ChaCha20_Poly1305_seal` and `ChaCha20_Poly1305_open` refuse it otherwise.
+pub fn ChaCha20_Poly1305_supported(len: usize) -> bool
+    ensures { result ≡ leb len specs.P_MAX }
+{
+    len <= CHACHA20_POLY1305_MAX
+}
+
+/// The key for Poly1305, which is for this IV only.
+fn poly1305_key_gen(key: &[u8; 32], iv: &[u8; 12]) -> [u8; 32]
+    ensures { result ≡ specs.poly1305_key_gen key.now iv.now }
+{
+    let mut out = [0; 32];
+    out.copy_from_slice(chacha20_block(key, 0, iv).split_at(32).0);
+    out
+}
+
+/// The zeros that fill up the last 16 bytes of a text with `len` bytes, out of 16.
+fn pad16(zeros: &[u8; 16], len: usize) -> &[u8]
+    requires { zeros.now ≡ replicate 16 0 }
+    ensures { result.now ≡ replicate ((16 - len % 16) % 16) 0 }
+{
+    zeros.split_at((16 - len % 16) % 16).0
+}
+
+/// The tag for the ciphertext `text`.
+fn mac(key: &[u8; 32], iv: &[u8; 12], aad: &[u8], text: &[u8]) -> [u8; 16]
+    ensures { result ≡ specs.tag key.now iv.now aad.now text.now }
+{
+    let zeros = [0; 16];
+    let mut ctx = Poly1305_Init(&poly1305_key_gen(key, iv));
+    Poly1305_Update(&mut ctx, aad);
+    Poly1305_Update(&mut ctx, pad16(&zeros, aad.len()));
+    Poly1305_Update(&mut ctx, text);
+    Poly1305_Update(&mut ctx, pad16(&zeros, text.len()));
+    Poly1305_Update(&mut ctx, &(aad.len() as u64).to_le_bytes());
+    Poly1305_Update(&mut ctx, &(text.len() as u64).to_le_bytes());
+    Poly1305_Final(&ctx)
+}
+
+/// Whether two tags are the same. This reads all of both, wherever they differ.
+fn same(a: &[u8; 16], b: &[u8; 16]) -> bool
+    ensures { result ≡ specs.same a.now b.now }
+{
+    let mut differ: u8 = 0;
+    let mut i: usize = 0;
+    while i < 16 {
+        differ |= a[i] ^ b[i];
+        i += 1;
+    }
+    differ == 0
+}
+
+/// Encrypts `text` in place, and returns the tag for it and for `aad`, the additional data. On an error the text stays
+/// as it was.
+///
+/// Never use an `iv` twice with the same key.
+pub fn ChaCha20_Poly1305_seal(
+    key: &[u8; 32],
+    iv: &[u8; 12],
+    aad: &[u8],
+    text: &mut [u8],
+) -> Result<[u8; 16], CHACHA20_POLY1305_ERROR>
+    ensures sealed {
+        length text.old ≤ specs.P_MAX →
+          let (ciphertext, tag) : List ℕ × List ℕ =
+            specs.chacha20_aead_encrypt key.now iv.now aad.now text.old in
+            (result ≡ Ok tag) × (text.new ≡ ciphertext)
+    }
+    ensures refused {
+        specs.P_MAX < length text.old →
+          (result ≡ Err types.CHACHA20_POLY1305_ERROR.Length) × (text.new ≡ text.old)
+    }
+{
+    if !ChaCha20_Poly1305_supported(text.len()) {
+        return Err(CHACHA20_POLY1305_ERROR::Length);
+    }
+    ChaCha20_ctr32(text, key, 1, iv);
+    Ok(mac(key, iv, aad, text))
+}
+
+/// Checks `tag`, and then decrypts `text` in place. On an error the text stays as it was: it is never decrypted if the
+/// tag is wrong.
+pub fn ChaCha20_Poly1305_open(
+    key: &[u8; 32],
+    iv: &[u8; 12],
+    aad: &[u8],
+    text: &mut [u8],
+    tag: &[u8; 16],
+) -> Result<(), CHACHA20_POLY1305_ERROR>
+    ensures opened {
+        length text.old ≤ specs.P_MAX →
+          elim (specs.chacha20_aead_decrypt key.now iv.now aad.now text.old tag.now) [
+            | some plaintext ↦ (result ≡ Ok tt) × (text.new ≡ plaintext)
+            | none ↦ (result ≡ Err types.CHACHA20_POLY1305_ERROR.Tag) × (text.new ≡ text.old)
+          ]
+    }
+    ensures refused {
+        specs.P_MAX < length text.old →
+          (result ≡ Err types.CHACHA20_POLY1305_ERROR.Length) × (text.new ≡ text.old)
+    }
+    ensures undoes {
+        (plaintext : List ℕ) → length plaintext ≤ specs.P_MAX →
+          (text.old, tag.now) ≡ specs.chacha20_aead_encrypt key.now iv.now aad.now plaintext →
+          (result ≡ Ok tt) × (text.new ≡ plaintext)
+    }
+{
+    if !ChaCha20_Poly1305_supported(text.len()) {
+        return Err(CHACHA20_POLY1305_ERROR::Length);
+    }
+    if !same(tag, &mac(key, iv, aad, text)) {
+        return Err(CHACHA20_POLY1305_ERROR::Tag);
+    }
+    ChaCha20_ctr32(text, key, 1, iv);
+    Ok(())
+}

@@ -1,0 +1,35 @@
+-- Copyright 2026 The openssl-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What a context has taken so far. The function for a whole message doesn't mention it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.poly1305.specs.Rfc use P, accumulate, key_r, key_s
+from Rattle.poly1305.types use POLY1305
+from native.List use drop, length, take
+from std.List use List, ◌++◌
+from std.Path use ◌≡◌
+
+-- The number that words of 64 bits make, the lowest first
+abbrev pub two : ℕ × ℕ → ℕ
+two w = w.0 + w.1 * 2 ^ 64
+
+abbrev pub three : ℕ × ℕ × ℕ → ℕ
+three w = w.0 + w.1 * 2 ^ 64 + w.2 * 2 ^ 128
+
+-- The bits of r that are 0, in its two words. The code needs them for its short carries.
+abbrev pub Clamped : ℕ × ℕ → Type 0
+Clamped r = (r.0 < 2 ^ 60) × (r.1 < 2 ^ 60) × (r.1 % 4 ≡ 0)
+
+-- `old` with `new` written over it from `at` on
+abbrev pub paste : ℕ → List ℕ → List ℕ → List ℕ
+paste at old new = take at old ++ (new ++ drop (at + length new) old)
+
+-- `c` belongs to `key` and has taken `message`: the whole blocks are in the accumulator, and the buffer has the rest.
+pub record Holds (key message : List ℕ) (c : POLY1305) : Type 0 where
+  pub is_r : two c.r ≡ key_r key
+  pub is_s : two c.nonce ≡ key_s key
+  pub done : ℕ
+  pub value : three c.h % P ≡ accumulate (key_r key) 0 done message
+  pub size : length message ≡ 16 * done + c.num
+  pub rest : take c.num c.data ≡ drop (16 * done) message

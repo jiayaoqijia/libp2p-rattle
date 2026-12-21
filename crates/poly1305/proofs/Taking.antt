@@ -1,0 +1,172 @@
+-- Copyright 2026 The openssl-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Lemmas on the message: it goes into the accumulator block by block, and in pieces of any length.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.poly1305.crate.proofs.Bytes use paste-front, whole-block, zeros-after
+from Rattle.poly1305.specs.Internal use Holds, paste, three, two
+from Rattle.poly1305.specs.Rfc use P, accumulate, blocks, key_r, key_s, number
+from Rattle.poly1305.types use POLY1305
+from native.List use
+    drop, drop-append_of_le, drop-drop, drop_of_length-le, length, length-append, length-drop,
+    length-take_of_le, replicate, take, take-append_of_le, take_of_length-le
+from native.Nat use mod-add-mod, mod-mul-mod
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Blocks
+
+-- After `k` blocks, the rest of the message goes on from there.
+pub accumulate-more : (r a k j : ℕ) (message : List ℕ) →
+    accumulate r a (k + j) message ≡ accumulate r (accumulate r a k message) j (drop (16 * k) message)
+accumulate-more r a zero j message =
+    ap₂ (accumulate r a) {x = 0 + j} {y = j} omega (sym (ap (λ n. drop n message) {x = 16 * 0} {y = 0} omega))
+accumulate-more r a (suc k) j message =
+    ap (λ n. accumulate r a n message) {x = suc k + j} {y = suc (k + j)} omega
+    ∙ accumulate-more r ((a + number (take 16 message)) * r % P) k j (drop 16 message)
+    ∙ ap (accumulate r (accumulate r a (suc k) message) j)
+        (drop-drop (16 * k) 16 message ∙ ap (λ n. drop n message) {x = 16 + 16 * k} {y = 16 * suc k} omega)
+
+-- The first `k` blocks don't depend on what follows them.
+pub accumulate-prefix : (r a k : ℕ) (front back : List ℕ) → 16 * k ≤ length front →
+    accumulate r a k (front ++ back) ≡ accumulate r a k front
+accumulate-prefix r a zero front back inside = refl
+accumulate-prefix r a (suc k) front back inside =
+    ap₂ (λ first rest. accumulate r ((a + number first) * r % P) k rest)
+      (take-append_of_le 16 front back (omega only inside)) (drop-append_of_le 16 front back (omega only inside))
+    ∙ accumulate-prefix r ((a + number (take 16 front)) * r % P) k (drop 16 front) back
+        (omega only (inside, length-drop 16 front))
+
+-- A sum may be reduced before it is multiplied.
+pub reduced-first : (h n r : ℕ) → (h + n) * r % P ≡ (h % P + n) * r % P
+reduced-first h n r =
+    sym (mod-mul-mod (h + n) r P) ∙ ap (λ it. it * r % P) (sym (mod-add-mod h P n))
+    ∙ mod-mul-mod (h % P + n) r P
+
+-- One step of the loop over whole blocks
+pub one-block : (r s a : ℕ) (m : ℕ × ℕ) (block rest rest2 : List ℕ) → 16 ≤ length rest →
+    block ≡ take 16 rest → rest2 ≡ drop 16 rest → two m ≡ of_little_endian block →
+    a ≡ (s + two m + 1 * 2 ^ 128) * r % P →
+    accumulate r a (length rest2 / 16) rest2 ≡ accumulate r (s % P) (length rest / 16) rest
+one-block r s a m block rest rest2 long is_block is_rest is_m is_a =
+    let first = take 16 rest in
+    let is_number : two m + 2 ^ 128 ≡ number first =
+      ap (λ n. n + 2 ^ 128) (is_m ∙ ap of_little_endian is_block)
+      ∙ sym (whole-block first (length-take_of_le 16 rest long)) in
+    let is_next : a ≡ (s % P + number first) * r % P =
+      is_a ∙ ap (λ n. n * r % P) (omega only is_number) ∙ reduced-first s (number first) r in
+    ap₂ (λ b l. accumulate r b (length l / 16) l) is_next is_rest
+    ∙ ap (λ n. accumulate r ((s % P + number first) * r % P) n (drop 16 rest))
+        {x = length (drop 16 rest) / 16} {y = length rest / 16 - 1} (omega only (length-drop 16 rest, long))
+    ∙ ap (λ n. accumulate r (s % P) n rest) {x = suc (length rest / 16 - 1)} {y = length rest / 16} (omega only long)
+
+-- ---- A context takes a piece
+
+-- A short piece only goes into the buffer.
+pub taken-short : {key message : List ℕ} {c : POLY1305} (piece : List ℕ) (c2 : POLY1305) →
+    Holds key message c → length c.data ≡ 16 → c.num + length piece < 16 →
+    c2.h ≡ c.h → c2.r ≡ c.r → c2.nonce ≡ c.nonce → c2.num ≡ c.num + length piece →
+    c2.data ≡ paste c.num c.data piece → Holds key (message ++ piece) c2
+taken-short {key} {message} {c} piece c2 held size short is_h is_r is_s is_num is_data =
+    let k = held.done in
+    record {
+      is_r = ap two is_r ∙ held.is_r;
+      is_s = ap two is_s ∙ held.is_s;
+      done = k;
+      value = ap (λ h. three h % P) is_h ∙ held.value
+        ∙ sym (accumulate-prefix (key_r key) 0 k message piece (omega only held.size));
+      size = length-append message piece ∙ omega only (held.size, is_num);
+      rest = ap₂ take is_num is_data ∙ paste-front c.num c.data piece (omega only (size, short))
+        ∙ ap (λ it. it ++ piece) held.rest
+        ∙ sym (drop-append_of_le (16 * k) message piece (omega only held.size));
+    }
+
+-- The message so far is whole blocks. The code takes those of the next piece, and what follows them goes
+-- into the buffer.
+pub taken-blocks : {key : List ℕ} (message piece buffer : List ℕ) (a k : ℕ) (c2 : POLY1305) →
+    two c2.r ≡ key_r key → two c2.nonce ≡ key_s key → length buffer ≡ 16 → length message ≡ 16 * k →
+    a ≡ accumulate (key_r key) 0 k message →
+    three c2.h % P ≡ accumulate (key_r key) a (length piece / 16) piece →
+    c2.num ≡ length piece % 16 → c2.data ≡ paste 0 buffer (drop (length piece - c2.num) piece) →
+    Holds key (message ++ piece) c2
+taken-blocks {key} message piece buffer a k c2 is_r is_s room whole is_a is_h is_num is_data =
+    let j = length piece / 16 in
+    let all = message ++ piece in
+    let tail = drop (length piece - c2.num) piece in
+    let after : drop (16 * k) all ≡ piece =
+      drop-append_of_le (16 * k) message piece (omega only whole)
+      ∙ ap (λ it. it ++ piece) (drop_of_length-le message (omega only whole)) in
+    let size : length tail ≡ c2.num = length-drop (length piece - c2.num) piece ∙ omega only is_num in
+    record {
+      is_r = is_r;
+      is_s = is_s;
+      done = k + j;
+      value = is_h
+        ∙ ap₂ (λ b rest. accumulate (key_r key) b j rest)
+            (is_a ∙ sym (accumulate-prefix (key_r key) 0 k message piece (omega only whole))) (sym after)
+        ∙ sym (accumulate-more (key_r key) 0 k j all);
+      size = length-append message piece ∙ omega only (whole, is_num);
+      rest =
+        ap₂ take {y = 0 + length tail} (omega only size) is_data
+        ∙ paste-front 0 buffer tail (omega only (size, is_num, room))
+        ∙ ap (λ n. drop n piece) {y = 16 * j} (omega only is_num)
+        ∙ ap (drop (16 * j)) (sym after) ∙ drop-drop (16 * j) (16 * k) all
+        ∙ ap (λ n. drop n all) {y = 16 * (k + j)} (omega only);
+    }
+
+-- The start of the piece fills the buffer, which is the next block.
+pub taken-filled : {key message : List ℕ} {c : POLY1305} (first buffer : List ℕ) (a : ℕ) →
+    (held : Holds key message c) → length c.data ≡ 16 → c.num + length first ≡ 16 →
+    buffer ≡ paste c.num c.data first → length buffer ≡ 16 →
+    a ≡ accumulate (two c.r) (three c.h % P) (length buffer / 16) buffer →
+    (length (message ++ first) ≡ 16 * (held.done + 1))
+    × (a ≡ accumulate (key_r key) 0 (held.done + 1) (message ++ first))
+taken-filled {key} {message} {c} first buffer a held room fills is_buffer full is_a =
+    let k = held.done in
+    let all = message ++ first in
+    let kept : buffer ≡ drop (16 * k) all =
+      sym (take_of_length-le buffer {i = 16} (omega only full))
+      ∙ ap₂ take (sym fills) is_buffer ∙ paste-front c.num c.data first (omega only (room, fills))
+      ∙ ap (λ it. it ++ first) held.rest
+      ∙ sym (drop-append_of_le (16 * k) message first (omega only held.size)) in
+    (length-append message first ∙ omega only (held.size, fills),
+     is_a
+     ∙ ap (λ n. accumulate (two c.r) (three c.h % P) n buffer) {x = length buffer / 16} {y = 1} (omega only full)
+     ∙ ap (λ r. accumulate r (three c.h % P) 1 buffer) held.is_r
+     ∙ ap₂ (λ b rest. accumulate (key_r key) b 1 rest)
+         (held.value ∙ sym (accumulate-prefix (key_r key) 0 k message first (omega only held.size))) kept
+     ∙ sym (accumulate-more (key_r key) 0 k 1 all))
+
+-- ---- The last block
+
+pub none-left : {key message : List ℕ} {c : POLY1305} → (held : Holds key message c) → c.num ≡ 0 →
+    three c.h % P ≡ accumulate (key_r key) 0 (blocks message) message
+none-left {key} {message} held none =
+    held.value
+    ∙ ap (λ n. accumulate (key_r key) 0 n message) {x = held.done} {y = blocks message}
+        (omega only (held.size, none))
+
+-- A short block has a byte 1 after it, and then zeros.
+pub last-block : {key message : List ℕ} {c : POLY1305} (last : List ℕ) (m : ℕ × ℕ) (h : ℕ) →
+    (held : Holds key message c) → 0 < c.num → c.num < 16 →
+    last ≡ take c.num c.data ++ 1 ∷ replicate (15 - c.num) 0 → two m ≡ of_little_endian last →
+    h % P ≡ (three c.h + two m + 0 * 2 ^ 128) * two c.r % P →
+    h % P ≡ accumulate (key_r key) 0 (blocks message) message
+last-block {key} {message} {c} last m h held some_left short is_last is_m is_h =
+    let k = held.done in
+    let rest = drop (16 * k) message in
+    let block : two m ≡ number (take 16 rest) =
+      is_m ∙ ap of_little_endian (is_last ∙ ap (λ it. it ++ 1 ∷ replicate (15 - c.num) 0) held.rest)
+      ∙ ap of_little_endian (sym (append_assoc rest [ 1 ] (replicate (15 - c.num) 0)))
+      ∙ zeros-after (rest ++ [ 1 ]) (15 - c.num)
+      ∙ ap number (sym
+          (take_of_length-le rest {i = 16} (omega only (length-drop (16 * k) message, held.size, short)))) in
+    is_h
+    ∙ ap (λ n. n * two c.r % P) (omega only (block))
+    ∙ reduced-first (three c.h) (number (take 16 rest)) (two c.r)
+    ∙ ap₂ (λ b r. (b + number (take 16 rest)) * r % P) held.value held.is_r
+    ∙ sym (accumulate-more (key_r key) 0 k 1 message)
+    ∙ ap (λ n. accumulate (key_r key) 0 n message) {x = k + 1} {y = blocks message}
+        (omega only (held.size, some_left, short))

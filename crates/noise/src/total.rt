@@ -1,0 +1,12 @@
+// The crate's root in the builds with proofs, where `lib.rs` can't say this: all
+// functions here end, and none of them panics.
+
+#![dialect(Rust)]
+#![total]
+#![targets("x86_64-linux")]
+
+mod pattern;
+mod session;
+
+pub use pattern::{Cipher, Handshake, TAG};
+pub use session::{Entropy, NoiseError, Opening, Session};

@@ -1,0 +1,7 @@
+-- Copyright 2026 The openssl-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- `Rfc` is the standard, and all that the contracts mention.
+
+pub mod Rfc
+pub from Rfc use *

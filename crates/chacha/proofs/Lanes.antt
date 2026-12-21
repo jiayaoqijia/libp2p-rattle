@@ -1,0 +1,128 @@
+-- Copyright 2026 The chacha20-rattle and openssl-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What the operations on vectors do in one lane.
+
+from Prim.Native.Nat use bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.chacha.crate.proofs.Shuffles use each
+from Rattle.chacha.specs.Rfc use rotate
+from native.Bits use mul-two-pow-bit_or
+from native.List use get_or, length, replicate
+from std.List use List, [], zip_with, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub lane_of_zip : (f : ℕ → ℕ → ℕ) (nothing : f 0 0 ≡ 0) (xs ys : List ℕ) (k : ℕ)
+    → length xs ≡ length ys
+    → get_or (zip_with f xs ys) k 0 ≡ f (get_or xs k 0) (get_or ys k 0)
+unfolding zip_with
+lane_of_zip f nothing [] [] k same = sym nothing
+lane_of_zip f nothing [] (y ∷ ys) k same = absurd omega
+lane_of_zip f nothing (x ∷ xs) [] k same = absurd omega
+lane_of_zip f nothing (x ∷ xs) (y ∷ ys) zero same = refl
+lane_of_zip f nothing (x ∷ xs) (y ∷ ys) (suc k) same = lane_of_zip f nothing xs ys k omega
+
+-- The same when each lane of the second vector is `y`
+pub lane_of_splat : (f : ℕ → ℕ → ℕ) (y : ℕ) (nothing : f 0 y ≡ 0) (xs : List ℕ) (count k : ℕ)
+    → length xs ≡ count
+    → get_or (zip_with f xs (replicate count y)) k 0 ≡ f (get_or xs k 0) y
+unfolding replicate zip_with
+lane_of_splat f y nothing [] zero k same = sym nothing
+lane_of_splat f y nothing [] (suc count) k same = absurd omega
+lane_of_splat f y nothing (x ∷ xs) zero k same = absurd omega
+lane_of_splat f y nothing (x ∷ xs) (suc count) zero same = refl
+lane_of_splat f y nothing (x ∷ xs) (suc count) (suc k) same = lane_of_splat f y nothing xs count k omega
+
+splat_at : (count x k : ℕ) → k < count → get_or (replicate count x) k 0 ≡ x
+unfolding replicate
+splat_at zero x k below = absurd omega
+splat_at (suc count) x zero below = refl
+splat_at (suc count) x (suc k) below = splat_at count x k omega
+
+pub splatted : (x k : ℕ) (lanes : List ℕ) → k < 8 → lanes ≡ replicate 8 x → get_or lanes k 0 ≡ x
+splatted x k lanes below is = ap (λ it. get_or it k 0) is ∙ splat_at 8 x k below
+
+pub counted_at : (k : ℕ) → k < 8 → get_or [ 0, 1, 2, 3, 4, 5, 6, 7 ] k 0 ≡ k
+counted_at = each (λ k. get_or [ 0, 1, 2, 3, 4, 5, 6, 7 ] k 0 ≡ k) refl refl refl refl refl refl refl refl
+
+-- A lane past the end counts as 0.
+past_the_end : (xs : List ℕ) (k : ℕ) → length xs ≤ k → get_or xs k 0 ≡ 0
+past_the_end [] k past = refl
+past_the_end (x ∷ xs) zero past = absurd omega
+past_the_end (x ∷ xs) (suc k) past = past_the_end xs k omega
+
+all_small : (xs : List ℕ) (count : ℕ)
+    → length xs ≡ count
+    → ((k : ℕ) → k < count → get_or xs k 0 < 2 ^ 32)
+    → (k : ℕ)
+    → get_or xs k 0 < 2 ^ 32
+all_small xs count same small k =
+    let cases : (k < count) ⊎ (count ≤ k) = omega in
+    elim cases [
+      | inl inside ↦ small k inside
+      | inr past ↦ rw (past_the_end xs k (omega (same, past))) omega
+    ]
+
+abbrev pub shl : ℕ → ℕ → ℕ
+shl x y = x * 2 ^ (y % 32) % 2 ^ 32
+
+abbrev pub shr : ℕ → ℕ → ℕ
+shr x y = x / 2 ^ (y % 32)
+
+-- A rotation is two shifts. No bit comes from both.
+
+pub turn_16 : (x : ℕ) → x < 2 ^ 32 → bit_or (x * 2 ^ 16 % 2 ^ 32) (x / 2 ^ 16) ≡ rotate 16 x
+turn_16 x small =
+    let low : x * 2 ^ 16 % 2 ^ 32 ≡ x % 2 ^ 16 * 2 ^ 16 = omega in
+    let high : x / 2 ^ 16 < 2 ^ 16 = omega in
+    ap (λ y. bit_or y (x / 2 ^ 16)) low ∙ mul-two-pow-bit_or 16 (x % 2 ^ 16) (x / 2 ^ 16) high ∙ omega
+
+pub turn_12 : (x : ℕ) → x < 2 ^ 32 → bit_or (x * 2 ^ 12 % 2 ^ 32) (x / 2 ^ 20) ≡ rotate 12 x
+turn_12 x small =
+    let low : x * 2 ^ 12 % 2 ^ 32 ≡ x % 2 ^ 20 * 2 ^ 12 = omega in
+    let high : x / 2 ^ 20 < 2 ^ 12 = omega in
+    ap (λ y. bit_or y (x / 2 ^ 20)) low ∙ mul-two-pow-bit_or 12 (x % 2 ^ 20) (x / 2 ^ 20) high ∙ omega
+
+pub turn_8 : (x : ℕ) → x < 2 ^ 32 → bit_or (x * 2 ^ 8 % 2 ^ 32) (x / 2 ^ 24) ≡ rotate 8 x
+turn_8 x small =
+    let low : x * 2 ^ 8 % 2 ^ 32 ≡ x % 2 ^ 24 * 2 ^ 8 = omega in
+    let high : x / 2 ^ 24 < 2 ^ 8 = omega in
+    ap (λ y. bit_or y (x / 2 ^ 24)) low ∙ mul-two-pow-bit_or 8 (x % 2 ^ 24) (x / 2 ^ 24) high ∙ omega
+
+pub turn_7 : (x : ℕ) → x < 2 ^ 32 → bit_or (x * 2 ^ 7 % 2 ^ 32) (x / 2 ^ 25) ≡ rotate 7 x
+turn_7 x small =
+    let low : x * 2 ^ 7 % 2 ^ 32 ≡ x % 2 ^ 25 * 2 ^ 7 = omega in
+    let high : x / 2 ^ 25 < 2 ^ 7 = omega in
+    ap (λ y. bit_or y (x / 2 ^ 25)) low ∙ mul-two-pow-bit_or 7 (x % 2 ^ 25) (x / 2 ^ 25) high ∙ omega
+
+-- The whole of `xor_turn`, where `x` is the xor, and `y` and `z` are it shifted to the left and to the right
+pub xor_turn_by : (left right : ℕ)
+    → shl 0 left ≡ 0
+    → shr 0 right ≡ 0
+    → ((x : ℕ) → x < 2 ^ 32 → bit_or (shl x left) (shr x right) ≡ rotate left x)
+    → (a b x y z turned : List ℕ)
+    → length a ≡ 8
+    → length b ≡ 8
+    → x ≡ zip_with bit_xor a b
+    → y ≡ zip_with shl x (replicate 8 left)
+    → z ≡ zip_with shr x (replicate 8 right)
+    → turned ≡ zip_with bit_or y z
+    → length x ≡ 8
+    → length y ≡ 8
+    → length z ≡ 8
+    → ((k : ℕ) → k < 8 → get_or x k 0 < 2 ^ 32)
+    → (k : ℕ)
+    → get_or turned k 0 ≡ rotate left (bit_xor (get_or a k 0) (get_or b k 0))
+xor_turn_by left right none_left none_right turn a b x y z turned in_a in_b is_x is_y is_z is in_x in_y in_z small k =
+    let at_x : get_or x k 0 ≡ bit_xor (get_or a k 0) (get_or b k 0) =
+      ap (λ it. get_or it k 0) is_x ∙ lane_of_zip bit_xor refl a b k (in_a ∙ sym in_b) in
+    let at_y : get_or y k 0 ≡ shl (get_or x k 0) left =
+      ap (λ it. get_or it k 0) is_y ∙ lane_of_splat shl left none_left x 8 k in_x in
+    let at_z : get_or z k 0 ≡ shr (get_or x k 0) right =
+      ap (λ it. get_or it k 0) is_z ∙ lane_of_splat shr right none_right x 8 k in_x in
+    ap (λ it. get_or it k 0) is
+    ∙ lane_of_zip bit_or refl y z k (in_y ∙ sym in_z)
+    ∙ ap (λ l. bit_or l (get_or z k 0)) at_y
+    ∙ ap (bit_or (shl (get_or x k 0) left)) at_z
+    ∙ turn (get_or x k 0) (all_small x 8 in_x small k)
+    ∙ ap (rotate left) at_x

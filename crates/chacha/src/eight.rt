@@ -1,0 +1,162 @@
+// Copyright 2026 The chacha20-rattle and openssl-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Eight blocks at once, for long texts. Each of the 16 vectors has the same word of all 8.
+
+use crate::state::State;
+use crate::vector::{plus, quarter_round};
+use crate::xor::xor_row;
+use std::simd::u32x8;
+
+ghost { from native.List use get_elem? };
+ghost { from std.Option use some };
+
+#[inline(always)]
+fn double_round(s: State<u32x8>) -> State<u32x8>
+    ensures { (k : ℕ) → specs.state_in specs.lane_of result k ≡ specs.double_round (specs.state_in specs.lane_of s k) }
+{
+    let (a0, a4, a8, a12) = quarter_round(s.w0, s.w4, s.w8, s.w12);
+    let (a1, a5, a9, a13) = quarter_round(s.w1, s.w5, s.w9, s.w13);
+    let (a2, a6, a10, a14) = quarter_round(s.w2, s.w6, s.w10, s.w14);
+    let (a3, a7, a11, a15) = quarter_round(s.w3, s.w7, s.w11, s.w15);
+    let (w0, w5, w10, w15) = quarter_round(a0, a5, a10, a15);
+    let (w1, w6, w11, w12) = quarter_round(a1, a6, a11, a12);
+    let (w2, w7, w8, w13) = quarter_round(a2, a7, a8, a13);
+    let (w3, w4, w9, w14) = quarter_round(a3, a4, a9, a14);
+    State { w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15 }
+}
+
+#[inline(always)]
+fn double_rounds(s: State<u32x8>, count: usize) -> State<u32x8>
+    ensures {
+        (k : ℕ) → specs.state_in specs.lane_of result k ≡ specs.double_rounds count (specs.state_in specs.lane_of s k)
+    }
+{
+    let mut stirred = s;
+    for i in 0..count {
+        stirred = double_round(stirred);
+    }
+    stirred
+}
+
+#[inline(always)]
+fn add_words(s: State<u32x8>, t: State<u32x8>) -> State<u32x8>
+    ensures {
+        (k : ℕ)
+        → specs.state_in specs.lane_of result k
+          ≡ specs.add_words (specs.state_in specs.lane_of s k) (specs.state_in specs.lane_of t k)
+    }
+{
+    State {
+        w0: plus(s.w0, t.w0),
+        w1: plus(s.w1, t.w1),
+        w2: plus(s.w2, t.w2),
+        w3: plus(s.w3, t.w3),
+        w4: plus(s.w4, t.w4),
+        w5: plus(s.w5, t.w5),
+        w6: plus(s.w6, t.w6),
+        w7: plus(s.w7, t.w7),
+        w8: plus(s.w8, t.w8),
+        w9: plus(s.w9, t.w9),
+        w10: plus(s.w10, t.w10),
+        w11: plus(s.w11, t.w11),
+        w12: plus(s.w12, t.w12),
+        w13: plus(s.w13, t.w13),
+        w14: plus(s.w14, t.w14),
+        w15: plus(s.w15, t.w15),
+    }
+}
+
+/// The state for the block `count`, and for those that follow in the other lanes.
+#[inline(always)]
+fn counted(from: &State<u32>, count: u32) -> State<u32x8>
+    ensures {
+        (k : ℕ) → k < 8 → specs.state_in specs.lane_of result k ≡ record from.now { w12 = specs.add count k }
+    }
+{
+    State {
+        w0: u32x8::splat(from.w0),
+        w1: u32x8::splat(from.w1),
+        w2: u32x8::splat(from.w2),
+        w3: u32x8::splat(from.w3),
+        w4: u32x8::splat(from.w4),
+        w5: u32x8::splat(from.w5),
+        w6: u32x8::splat(from.w6),
+        w7: u32x8::splat(from.w7),
+        w8: u32x8::splat(from.w8),
+        w9: u32x8::splat(from.w9),
+        w10: u32x8::splat(from.w10),
+        w11: u32x8::splat(from.w11),
+        w12: plus(u32x8::splat(count), u32x8::from_array([0, 1, 2, 3, 4, 5, 6, 7])),
+        w13: u32x8::splat(from.w13),
+        w14: u32x8::splat(from.w14),
+        w15: u32x8::splat(from.w15),
+    }
+}
+
+/// The words of the block `count`, and of those that follow in the other lanes.
+#[inline(always)]
+pub(crate) fn eight_blocks(from: &State<u32>, count: u32) -> State<u32x8>
+    ensures {
+        (k : ℕ)
+        → k < 8
+        → specs.state_in specs.lane_of result k ≡ specs.block_words from.now (specs.add count k)
+    }
+{
+    let s = counted(from, count);
+    add_words(double_rounds(s, 10), s)
+}
+
+/// Turns rows into columns: vector `k` of the result has lane `k` of each.
+#[inline(always)]
+fn columns(a: u32x8, b: u32x8, c: u32x8, d: u32x8, e: u32x8, f: u32x8, g: u32x8, h: u32x8) -> [u32x8; 8]
+    ensures {
+        (k : ℕ)
+        → k < 8
+        → get_elem? result k ≡ some (specs.column a b c d e f g h k)
+    }
+{
+    let ab0 = a.shuffle(b, [0, 8, 1, 9, 4, 12, 5, 13]);
+    let ab2 = a.shuffle(b, [2, 10, 3, 11, 6, 14, 7, 15]);
+    let cd0 = c.shuffle(d, [0, 8, 1, 9, 4, 12, 5, 13]);
+    let cd2 = c.shuffle(d, [2, 10, 3, 11, 6, 14, 7, 15]);
+    let ef0 = e.shuffle(f, [0, 8, 1, 9, 4, 12, 5, 13]);
+    let ef2 = e.shuffle(f, [2, 10, 3, 11, 6, 14, 7, 15]);
+    let gh0 = g.shuffle(h, [0, 8, 1, 9, 4, 12, 5, 13]);
+    let gh2 = g.shuffle(h, [2, 10, 3, 11, 6, 14, 7, 15]);
+    let low0 = ab0.shuffle(cd0, [0, 1, 8, 9, 4, 5, 12, 13]);
+    let low1 = ab0.shuffle(cd0, [2, 3, 10, 11, 6, 7, 14, 15]);
+    let low2 = ab2.shuffle(cd2, [0, 1, 8, 9, 4, 5, 12, 13]);
+    let low3 = ab2.shuffle(cd2, [2, 3, 10, 11, 6, 7, 14, 15]);
+    let high0 = ef0.shuffle(gh0, [0, 1, 8, 9, 4, 5, 12, 13]);
+    let high1 = ef0.shuffle(gh0, [2, 3, 10, 11, 6, 7, 14, 15]);
+    let high2 = ef2.shuffle(gh2, [0, 1, 8, 9, 4, 5, 12, 13]);
+    let high3 = ef2.shuffle(gh2, [2, 3, 10, 11, 6, 7, 14, 15]);
+    let k0 = low0.shuffle(high0, [0, 1, 2, 3, 8, 9, 10, 11]);
+    let k1 = low1.shuffle(high1, [0, 1, 2, 3, 8, 9, 10, 11]);
+    let k2 = low2.shuffle(high2, [0, 1, 2, 3, 8, 9, 10, 11]);
+    let k3 = low3.shuffle(high3, [0, 1, 2, 3, 8, 9, 10, 11]);
+    let k4 = low0.shuffle(high0, [4, 5, 6, 7, 12, 13, 14, 15]);
+    let k5 = low1.shuffle(high1, [4, 5, 6, 7, 12, 13, 14, 15]);
+    let k6 = low2.shuffle(high2, [4, 5, 6, 7, 12, 13, 14, 15]);
+    let k7 = low3.shuffle(high3, [4, 5, 6, 7, 12, 13, 14, 15]);
+    [k0, k1, k2, k3, k4, k5, k6, k7]
+}
+
+/// Xors `data`, from `at` on, with the first `count` of the 8 blocks in `s`.
+#[inline(always)]
+pub(crate) fn xor_blocks(data: &mut [u8], at: usize, count: usize, s: &State<u32x8>)
+    requires data { at + 64 * count ≤ length data.old }
+    requires blocks { count ≤ 8 }
+    ensures {
+        data.new
+        ≡ specs.xor_blocks (λ k. specs.serialize (specs.state_in specs.lane_of s.now k)) at count data.old
+    }
+{
+    let low = columns(s.w0, s.w1, s.w2, s.w3, s.w4, s.w5, s.w6, s.w7);
+    let high = columns(s.w8, s.w9, s.w10, s.w11, s.w12, s.w13, s.w14, s.w15);
+    for k in 0..count {
+        xor_row(data, at + 64 * k, low[k]);
+        xor_row(data, at + 64 * k + 32, high[k]);
+    }
+}

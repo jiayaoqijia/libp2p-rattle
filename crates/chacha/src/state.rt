@@ -1,0 +1,73 @@
+// Copyright 2026 The chacha20-rattle and openssl-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The state of 16 words.
+
+use core::slice::copy_chunk_at;
+use std::marker::Model;
+
+ghost { from Rattle.core.specs.Numbers.Bits use of_little_endian };
+
+/// The 16 words of a state, or 16 vectors with the words of 8 states. `specs.state_in` is the state in one lane.
+#[derive(Clone, Copy)]
+pub(crate) struct State<W> {
+    pub w0: W,
+    pub w1: W,
+    pub w2: W,
+    pub w3: W,
+    pub w4: W,
+    pub w5: W,
+    pub w6: W,
+    pub w7: W,
+    pub w8: W,
+    pub w9: W,
+    pub w10: W,
+    pub w11: W,
+    pub w12: W,
+    pub w13: W,
+    pub w14: W,
+    pub w15: W,
+}
+
+impl<W> Model for State<W> {
+    ghost Value = { specs.Sixteen W };
+    ghost State = {
+        λ w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15. record {
+            w0 = w0; w1 = w1; w2 = w2; w3 = w3; w4 = w4; w5 = w5; w6 = w6; w7 = w7;
+            w8 = w8; w9 = w9; w10 = w10; w11 = w11; w12 = w12; w13 = w13; w14 = w14; w15 = w15;
+        }
+    };
+}
+
+/// The word that the 4 bytes from `at` on make, the lowest first.
+#[inline(always)]
+pub(crate) fn word(bytes: &[u8], at: usize) -> u32
+    requires { at + 4 ≤ length bytes.now }
+    ensures { result ≡ of_little_endian (take 4 (drop at bytes.now)) }
+{
+    u32::from_le_bytes(copy_chunk_at::<u8, 4>(bytes, at))
+}
+
+/// The state of section 2.3 of the RFC, for block 0.
+pub(crate) fn start(key: &[u8; 32], nonce: &[u8; 12]) -> State<u32>
+    ensures { result ≡ specs.start key.now nonce.now }
+{
+    State {
+        w0: 0x6170_7865,
+        w1: 0x3320_646e,
+        w2: 0x7962_2d32,
+        w3: 0x6b20_6574,
+        w4: word(key, 0),
+        w5: word(key, 4),
+        w6: word(key, 8),
+        w7: word(key, 12),
+        w8: word(key, 16),
+        w9: word(key, 20),
+        w10: word(key, 24),
+        w11: word(key, 28),
+        w12: 0,
+        w13: word(nonce, 0),
+        w14: word(nonce, 4),
+        w15: word(nonce, 8),
+    }
+}

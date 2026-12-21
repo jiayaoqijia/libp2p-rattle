@@ -1,0 +1,84 @@
+// Copyright 2026 The chacha20-rattle and openssl-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Two blocks at once, for short texts and for what is left of long ones.
+
+use crate::state::State;
+use crate::vector::{plus, quarter_round};
+use std::marker::Model;
+use std::simd::u32x8;
+
+/// Two states. Each vector has a row of the first in its lanes 0 to 3, and the same row of the second in the others.
+/// `specs.half` is one of them.
+#[derive(Clone, Copy)]
+pub(crate) struct Rows {
+    pub a: u32x8,
+    pub b: u32x8,
+    pub c: u32x8,
+    pub d: u32x8,
+}
+
+impl Model for Rows {
+    ghost Value = { specs.Rows };
+    ghost Rows = { λ a b c d. record { a = a; b = b; c = c; d = d } };
+}
+
+/// Four quarter rounds on the columns. Then the rows are turned, so that the diagonals are columns, and turned back.
+#[inline(always)]
+fn double_round(s: Rows) -> Rows
+    ensures { (h : ℕ) → h < 2 → specs.half result h ≡ specs.double_round (specs.half s h) }
+{
+    let (a1, b1, c1, d1) = quarter_round(s.a, s.b, s.c, s.d);
+    let b2 = b1.swizzle([1, 2, 3, 0, 5, 6, 7, 4]);
+    let c2 = c1.swizzle([2, 3, 0, 1, 6, 7, 4, 5]);
+    let d2 = d1.swizzle([3, 0, 1, 2, 7, 4, 5, 6]);
+    let (a3, b3, c3, d3) = quarter_round(a1, b2, c2, d2);
+    let b4 = b3.swizzle([3, 0, 1, 2, 7, 4, 5, 6]);
+    let c4 = c3.swizzle([2, 3, 0, 1, 6, 7, 4, 5]);
+    let d4 = d3.swizzle([1, 2, 3, 0, 5, 6, 7, 4]);
+    Rows { a: a3, b: b4, c: c4, d: d4 }
+}
+
+#[inline(always)]
+pub(crate) fn double_rounds(s: Rows, count: usize) -> Rows
+    ensures { (h : ℕ) → h < 2 → specs.half result h ≡ specs.double_rounds count (specs.half s h) }
+{
+    let mut stirred = s;
+    for i in 0..count {
+        stirred = double_round(stirred);
+    }
+    stirred
+}
+
+/// `from` twice, with these two words in the place of the count.
+#[inline(always)]
+pub(crate) fn paired(from: &State<u32>, first: u32, second: u32) -> Rows
+    ensures first { specs.half result 0 ≡ record from.now { w12 = first } }
+    ensures second { specs.half result 1 ≡ record from.now { w12 = second } }
+{
+    Rows {
+        a: u32x8::from_array([from.w0, from.w1, from.w2, from.w3, from.w0, from.w1, from.w2, from.w3]),
+        b: u32x8::from_array([from.w4, from.w5, from.w6, from.w7, from.w4, from.w5, from.w6, from.w7]),
+        c: u32x8::from_array([from.w8, from.w9, from.w10, from.w11, from.w8, from.w9, from.w10, from.w11]),
+        d: u32x8::from_array([first, from.w13, from.w14, from.w15, second, from.w13, from.w14, from.w15]),
+    }
+}
+
+/// The block `count` and the one after it. Each is two vectors, with its first 8 words and its last 8.
+#[inline(always)]
+pub(crate) fn two_blocks(from: &State<u32>, count: u32) -> ((u32x8, u32x8), (u32x8, u32x8))
+    ensures first { specs.row_bytes result.0.0 ++ specs.row_bytes result.0.1 ≡ specs.block from.now count }
+    ensures second {
+        specs.row_bytes result.1.0 ++ specs.row_bytes result.1.1 ≡ specs.block from.now (specs.add count 1)
+    }
+{
+    let s = paired(from, count, count.wrapping_add(1));
+    let t = double_rounds(s, 10);
+    let a = plus(t.a, s.a);
+    let b = plus(t.b, s.b);
+    let c = plus(t.c, s.c);
+    let d = plus(t.d, s.d);
+    let first = (a.shuffle(b, [0, 1, 2, 3, 8, 9, 10, 11]), c.shuffle(d, [0, 1, 2, 3, 8, 9, 10, 11]));
+    let second = (a.shuffle(b, [4, 5, 6, 7, 12, 13, 14, 15]), c.shuffle(d, [4, 5, 6, 7, 12, 13, 14, 15]));
+    (first, second)
+}

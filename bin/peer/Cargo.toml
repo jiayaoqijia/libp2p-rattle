@@ -1,0 +1,20 @@
+[package]
+name = "peer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gossipsub = { path = "../../crates/gossipsub" }
+identify = { path = "../../crates/identify" }
+noise = { path = "../../crates/noise" }
+p2p_address = { path = "../../crates/p2p_address" }
+p2p_connection = { path = "../../crates/p2p_connection" }
+p2p_sha256 = { path = "../../crates/p2p_sha256" }
+p2p_snappy = { path = "../../crates/p2p_snappy" }
+p2p_wire = { path = "../../crates/p2p_wire" }
+yamux = { path = "../../crates/yamux" }

@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "p2p_address",
+    root = "src/total.rt",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@rattle//library/std",
+        "//crates/p2p_secp256k1",
+        "//crates/p2p_sha256",
+        "//crates/p2p_wire",
+    ],
+)

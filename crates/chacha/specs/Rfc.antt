@@ -1,0 +1,136 @@
+-- Copyright 2026 The chacha20-rattle and openssl-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- ChaCha20, as RFC 8439 defines it in sections 2.1 to 2.4. A word is a number below 2 ^ 32, and a text is a list of
+-- bytes. This is the definition of https://github.com/jiayaoqijia/chacha20-rattle, for 20 rounds only.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from native.List use drop, get_or, take
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ---- Words
+
+abbrev pub add : ℕ → ℕ → ℕ
+add x y = (x + y) % 2 ^ 32
+
+-- Moves the bits of `x` up by `n` places. Those that fall out come in again below.
+abbrev pub rotate : (n x : ℕ) → ℕ
+rotate n x = (x * 2 ^ n + x / 2 ^ (32 - n)) % 2 ^ 32
+
+-- ---- Section 2.1: the quarter round
+
+unfoldable pub quarter_round : (a b c d : ℕ) → ℕ × ℕ × ℕ × ℕ
+quarter_round a b c d =
+    let a1 : ℕ = add a b in
+    let d1 : ℕ = rotate 16 (bit_xor d a1) in
+    let c1 : ℕ = add c d1 in
+    let b1 : ℕ = rotate 12 (bit_xor b c1) in
+    let a2 : ℕ = add a1 b1 in
+    let d2 : ℕ = rotate 8 (bit_xor d1 a2) in
+    let c2 : ℕ = add c1 d2 in
+    let b2 : ℕ = rotate 7 (bit_xor b1 c2) in
+    (a2, b2, c2, d2)
+
+-- ---- Section 2.2: the state has 16 words
+
+pub record Sixteen (A : Type 0) : Type 0 where
+  pub w0 : A
+  pub w1 : A
+  pub w2 : A
+  pub w3 : A
+  pub w4 : A
+  pub w5 : A
+  pub w6 : A
+  pub w7 : A
+  pub w8 : A
+  pub w9 : A
+  pub w10 : A
+  pub w11 : A
+  pub w12 : A
+  pub w13 : A
+  pub w14 : A
+  pub w15 : A
+
+abbrev pub Words : Type 0
+Words = Sixteen ℕ
+
+-- ---- Section 2.3: the block function
+
+-- `inner_block` of section 2.3.1: four quarter rounds on the columns, and four on the diagonals
+unfoldable pub double_round : Words → Words
+double_round s =
+    let (a0, a4, a8, a12) = quarter_round s.w0 s.w4 s.w8 s.w12 in
+    let (a1, a5, a9, a13) = quarter_round s.w1 s.w5 s.w9 s.w13 in
+    let (a2, a6, a10, a14) = quarter_round s.w2 s.w6 s.w10 s.w14 in
+    let (a3, a7, a11, a15) = quarter_round s.w3 s.w7 s.w11 s.w15 in
+    let (b0, b5, b10, b15) = quarter_round a0 a5 a10 a15 in
+    let (b1, b6, b11, b12) = quarter_round a1 a6 a11 a12 in
+    let (b2, b7, b8, b13) = quarter_round a2 a7 a8 a13 in
+    let (b3, b4, b9, b14) = quarter_round a3 a4 a9 a14 in
+    record {
+      w0 = b0; w1 = b1; w2 = b2; w3 = b3;
+      w4 = b4; w5 = b5; w6 = b6; w7 = b7;
+      w8 = b8; w9 = b9; w10 = b10; w11 = b11;
+      w12 = b12; w13 = b13; w14 = b14; w15 = b15;
+    }
+
+unfoldable pub double_rounds : (count : ℕ) → Words → Words
+double_rounds zero s = s
+double_rounds (suc n) s = double_rounds n (double_round s)
+
+unfoldable pub add_words : (s t : Words) → Words
+add_words s t = record {
+  w0 = add s.w0 t.w0; w1 = add s.w1 t.w1; w2 = add s.w2 t.w2; w3 = add s.w3 t.w3;
+  w4 = add s.w4 t.w4; w5 = add s.w5 t.w5; w6 = add s.w6 t.w6; w7 = add s.w7 t.w7;
+  w8 = add s.w8 t.w8; w9 = add s.w9 t.w9; w10 = add s.w10 t.w10; w11 = add s.w11 t.w11;
+  w12 = add s.w12 t.w12; w13 = add s.w13 t.w13; w14 = add s.w14 t.w14; w15 = add s.w15 t.w15;
+}
+
+-- Eight words as bytes, the lowest byte of each first
+abbrev pub eight : (a b c d e f g h : ℕ) → List ℕ
+eight a b c d e f g h =
+    little_endian 4 a ++ little_endian 4 b ++ little_endian 4 c ++ little_endian 4 d
+    ++ little_endian 4 e ++ little_endian 4 f ++ little_endian 4 g ++ little_endian 4 h
+
+unfoldable pub serialize : Words → List ℕ
+serialize s =
+    eight s.w0 s.w1 s.w2 s.w3 s.w4 s.w5 s.w6 s.w7 ++ eight s.w8 s.w9 s.w10 s.w11 s.w12 s.w13 s.w14 s.w15
+
+-- The word that 4 bytes make: the one at `index` in a key or a nonce
+unfoldable pub word : (index : ℕ) (bytes : List ℕ) → ℕ
+word index bytes = of_little_endian (take 4 (drop (4 * index) bytes))
+
+-- The state of section 2.3 from a key of 32 bytes and a nonce of 12, with 0 as the block count
+abbrev pub start : (key nonce : List ℕ) → Words
+start key nonce = record {
+  w0 = 0x61707865; w1 = 0x3320646e; w2 = 0x79622d32; w3 = 0x6b206574;
+  w4 = word 0 key; w5 = word 1 key; w6 = word 2 key; w7 = word 3 key;
+  w8 = word 4 key; w9 = word 5 key; w10 = word 6 key; w11 = word 7 key;
+  w12 = 0; w13 = word 0 nonce; w14 = word 1 nonce; w15 = word 2 nonce;
+}
+
+-- The block with this count, as words and as bytes. The 20 rounds are 10 times a round on columns and one on diagonals.
+unfoldable pub block_words : (from : Words) (count : ℕ) → Words
+block_words from count = let s : Words = record from { w12 = count } in add_words (double_rounds 10 s) s
+
+abbrev pub block : (from : Words) (count : ℕ) → List ℕ
+block from count = serialize (block_words from count)
+
+abbrev pub chacha20_block : (key : List ℕ) (counter : ℕ) (nonce : List ℕ) → List ℕ
+chacha20_block key counter nonce = block (start key nonce) counter
+
+-- ---- Section 2.4: encryption and decryption
+
+-- The key stream is block 0, then block 1, and so on.
+abbrev pub key_byte : (from : Words) (position : ℕ) → ℕ
+key_byte from position = get_or (block from (position / 64)) (position % 64) 0
+
+-- Each byte of the text is xored with the next byte of the key stream, from `position` on.
+unfoldable pub encrypt : (from : Words) (position : ℕ) (text : List ℕ) → List ℕ
+encrypt _ _ [] = []
+encrypt from position (byte ∷ rest) = bit_xor byte (key_byte from position) ∷ encrypt from (suc position) rest
+
+-- The RFC starts with the block `counter`.
+abbrev pub chacha20_encrypt : (key : List ℕ) (counter : ℕ) (nonce text : List ℕ) → List ℕ
+chacha20_encrypt key counter nonce text = encrypt (start key nonce) (64 * counter) text

@@ -1,0 +1,196 @@
+// Copyright The OpenSSL Project Authors. Licensed under the Apache License 2.0.
+// Modified for Rattle in 2026. The changes are under GPL-3.0-only.
+//
+// A port of crypto/poly1305/poly1305.c, the half for 128-bit integers.
+
+//! Poly1305, proved to be the authenticator of RFC 8439.
+//!
+//! `specs/Rfc.antt` is section 2.5 of the RFC, in AnTT. Nothing here panics, and everything ends. In this source,
+//! branches and memory accesses depend only on lengths. Nothing is proved or measured about timing, and a compiler may
+//! add branches.
+//!
+//! **A key is for one message.** Whoever sees the tags of two messages under the same key can forge others.
+
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from Prim.Native.Nat use ◌%◌, ◌<◌, ◌^◌, ◌≤◌ };
+ghost { from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian };
+ghost { from native.List use drop, length, replicate, take };
+ghost { from std.List use [], ◌++◌ };
+
+pub const POLY1305_BLOCK_SIZE: usize = 16;
+pub const POLY1305_DIGEST_SIZE: usize = 16;
+pub const POLY1305_KEY_SIZE: usize = 32;
+
+/// What is known of a message so far. Numbers have 64 bits in each word, the lowest first.
+#[derive(Clone, Copy)]
+pub struct POLY1305 {
+    /// The accumulator, reduced to less than 5 * 2^128
+    h: (u64, u64, u64),
+    r: (u64, u64),
+    nonce: (u64, u64),
+    /// The first `num` bytes are those that don't fill a block yet.
+    data: [u8; 16],
+    num: usize,
+    ghost reduced: { h.2 ≤ 4 },
+    ghost clamped: { specs.Clamped r },
+    ghost room: { num < 16 },
+}
+
+/// The 8 bytes of `p` from `at` on as a number, the lowest byte first.
+#[inline(always)]
+fn U8TOU64(p: &[u8], at: usize) -> u64
+    requires { at + 8 ≤ length p.now }
+    ensures { result ≡ of_little_endian (take 8 (drop at p.now)) }
+{
+    let mut word = [0; 8];
+    word.copy_from_slice(p.split_at(at).1.split_at(8).0);
+    u64::from_le_bytes(word)
+}
+
+/// The lower and the upper half of `x`.
+#[inline(always)]
+fn halves(x: u128) -> (u64, u64)
+    ensures { (result.0 ≡ x % 2 ^ 64) × (result.1 ≡ x / 2 ^ 64) }
+{
+    ((x % 0x1_0000_0000_0000_0000) as u64, (x >> 64) as u64)
+}
+
+/// One block: `(h + m + padbit * 2^128) * r`, reduced to less than `5 * 2^128`, but not all the way.
+#[inline(always)]
+fn poly1305_block(h: (u64, u64, u64), r: (u64, u64), m: (u64, u64), padbit: u64) -> (u64, u64, u64)
+    requires reduced { h.2 ≤ 4 }
+    requires clamped { specs.Clamped r }
+    requires bit { padbit ≤ 1 }
+    ensures reduced { result.2 ≤ 4 }
+    ensures value {
+        specs.three result % specs.P ≡ (specs.three h + specs.two m + padbit * 2 ^ 128) * specs.two r % specs.P
+    }
+{
+    let (r0, r1) = r;
+    let s1 = r1 + (r1 >> 2);
+
+    // h += m
+    let (h0, c0) = halves(h.0 as u128 + m.0 as u128);
+    let (h1, c1) = halves(h.1 as u128 + c0 as u128 + m.1 as u128);
+    let h2 = h.2 + c1 + padbit;
+
+    // h *= r, where 2^130 is replaced by 5. The lowest two bits of r1 are 0, so r1 * 2^128 is s1.
+    let d0 = h0 as u128 * r0 as u128 + h1 as u128 * s1 as u128;
+    let d1 = h0 as u128 * r1 as u128 + h1 as u128 * r0 as u128 + h2 as u128 * s1 as u128;
+    let d2 = h2 * r0;
+    let (e0, f0) = halves(d0);
+    let (e1, f1) = halves(d1 + f0 as u128);
+    let e2 = d2 + f1;
+
+    // The bits from 2^130 on once more
+    let (g0, k0) = halves(e0 as u128 + (5 * (e2 >> 2)) as u128);
+    let (g1, k1) = halves(e1 as u128 + k0 as u128);
+    (g0, g1, (e2 & 3) + k1)
+}
+
+/// The blocks of `inp`, and not what is left after the last whole one.
+fn poly1305_blocks(h: (u64, u64, u64), r: (u64, u64), inp: &[u8]) -> (u64, u64, u64)
+    requires reduced { h.2 ≤ 4 }
+    requires clamped { specs.Clamped r }
+    ensures reduced { result.2 ≤ 4 }
+    ensures value {
+        specs.three result % specs.P
+          ≡ specs.accumulate (specs.two r) (specs.three h % specs.P) (length inp.now / 16) inp.now
+    }
+{
+    let mut sum = h;
+    let mut rest = inp;
+    'blocks: while 16 <= rest.len() {
+        let (block, others) = rest.split_at(16);
+        sum = poly1305_block(sum, r, (U8TOU64(block, 0), U8TOU64(block, 8)), 1);
+        rest = others;
+    }
+    sum
+}
+
+/// The accumulator modulo `2^130 - 5`, plus `nonce`, as the lowest 16 bytes.
+fn poly1305_emit(h: (u64, u64, u64), nonce: (u64, u64)) -> [u8; 16]
+    requires { h.2 ≤ 4 }
+    ensures { result ≡ little_endian 16 (specs.three h % specs.P + specs.two nonce) }
+{
+    // Is h + 5 at least 2^130? Then h is at least 2^130 - 5, and adding 5 takes that away from the lowest 128 bits.
+    let (_, c0) = halves(h.0 as u128 + 5);
+    let (_, c1) = halves(h.1 as u128 + c0 as u128);
+    let over = (h.2 + c1) >> 2;
+    let (g0, k0) = halves(h.0 as u128 + (5 * over) as u128);
+    let (g1, _) = halves(h.1 as u128 + k0 as u128);
+
+    let (t0, k1) = halves(g0 as u128 + nonce.0 as u128);
+    let (t1, _) = halves(g1 as u128 + k1 as u128 + nonce.1 as u128);
+    ((t1 as u128) << 64 | t0 as u128).to_le_bytes()
+}
+
+/// A context for `key`, which has taken no bytes yet.
+pub fn Poly1305_Init(key: &[u8; 32]) -> POLY1305
+    ensures { specs.Holds key.now [] result }
+{
+    POLY1305 {
+        h: (0, 0, 0),
+        r: (U8TOU64(key, 0) & 0x0ffffffc0fffffff, U8TOU64(key, 8) & 0x0ffffffc0ffffffc),
+        nonce: (U8TOU64(key, 16), U8TOU64(key, 24)),
+        data: [0; 16],
+        num: 0,
+    }
+}
+
+/// Copies `source` over `target`, from `at` on.
+fn put(target: &mut [u8], at: usize, source: &[u8])
+    requires { at + length source.now ≤ length target.old }
+    ensures { target.new ≡ specs.paste at target.old source.now }
+{
+    target.split_at_mut(at).1.split_at_mut(source.len()).0.copy_from_slice(source);
+}
+
+/// Appends `inp` to the message.
+pub fn Poly1305_Update(ctx: &mut POLY1305, inp: &[u8])
+    ensures { (key message : List ℕ) → specs.Holds key message ctx.old → specs.Holds key (message ++ inp.now) ctx.new }
+{
+    let num = ctx.num;
+    if inp.len() < 16 - num {
+        put(&mut ctx.data, num, inp);
+        ctx.num = num + inp.len();
+        return;
+    }
+    let mut rest = inp;
+    if num != 0 {
+        let (first, others) = inp.split_at(16 - num);
+        put(&mut ctx.data, num, first);
+        ctx.h = poly1305_blocks(ctx.h, ctx.r, &ctx.data);
+        rest = others;
+    }
+    ctx.h = poly1305_blocks(ctx.h, ctx.r, rest);
+    let left = rest.len() % 16;
+    put(&mut ctx.data, 0, rest.split_at(rest.len() - left).1);
+    ctx.num = left;
+}
+
+/// The tag for the key and the message that `ctx` has taken.
+pub fn Poly1305_Final(ctx: &POLY1305) -> [u8; 16]
+    ensures { (key message : List ℕ) → specs.Holds key message ctx.now → result ≡ specs.poly1305_mac key message }
+{
+    let num = ctx.num;
+    let mut h = ctx.h;
+    if num != 0 {
+        let mut last = [0; 16];
+        put(&mut last, 0, ctx.data.split_at(num).0);
+        last[num] = 1;
+        h = poly1305_block(h, ctx.r, (U8TOU64(&last, 0), U8TOU64(&last, 8)), 0);
+    }
+    poly1305_emit(h, ctx.nonce)
+}
+
+/// The tag for `key` and `data`, in one call.
+pub fn Poly1305(key: &[u8; 32], data: &[u8]) -> [u8; 16]
+    ensures { result ≡ specs.poly1305_mac key.now «data».now }
+{
+    let mut ctx = Poly1305_Init(key);
+    Poly1305_Update(&mut ctx, data);
+    Poly1305_Final(&ctx)
+}

@@ -1,0 +1,241 @@
+-- Copyright 2026 The openssl-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The answers to the goals that the default tactic leaves. The other files have the lemmas that they cite.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Bytes
+pub mod Field
+pub mod Key
+pub mod Taking
+pub mod Vectors
+
+from Prim.Native.Nat use bit_and, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.poly1305.crate.needs use
+    Poly1305_Final-returns-goal, Poly1305_Init-invariant_of-result-goal, Poly1305_Init-returns-goal,
+    Poly1305_Update-returns-goal, Poly1305_Update-returns-then-len-num-goal, poly1305_block-returns-goal,
+    poly1305_blocks-blocks-preserved-goal, poly1305_emit-returns-goal, put-returns-goal
+from Rattle.poly1305.crate.proofs.Bytes use joined, padded, put-is, same-bytes, two-words, words-at
+from Rattle.poly1305.crate.proofs.Field use W, lowest, reduced-all, reduced-product, with-nonce
+from Rattle.poly1305.crate.proofs.Key use cleared-is, cleared-small
+from Rattle.poly1305.crate.proofs.Taking use
+    last-block, none-left, one-block, taken-blocks, taken-filled, taken-short
+from Rattle.poly1305.specs.Internal use Holds, paste, three, two
+from Rattle.poly1305.specs.Rfc use P, accumulate, blocks, clamp, key_r
+from Rattle.poly1305.types use POLY1305
+from native.Bits use bit_and-two-pow-sub-one
+from native.List use
+    drop, length, length-set, length-take_of_le, replicate, set, take, take-append-drop
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (auto)
+
+-- ---- One block, and many
+
+pub poly1305_block-returns {𝓁} : poly1305_block-returns-goal {𝓁}
+poly1305_block-returns known =
+    let h = known.args.h in
+    let m = known.args.m in
+    let r = known.args.r in
+    let x0 = known.halves-h0.result.0 in
+    let x1 = known.halves-h1.result.0 in
+    let x2 = known.h2.result in
+    let e2 = known.e2.result in
+    let sum : x0 + x1 * W + x2 * W ^ 2 ≡ three h + two m + known.args.padbit * 2 ^ 128 =
+      omega only (known.halves-h0.ensures.value.0, known.halves-h0.ensures.value.1, known.halves-h1.ensures.value.0,
+        known.halves-h1.ensures.value.1, known.h2.is) in
+    ap (λ top. (known.halves-g0.result.0 + known.halves-g1.result.0 * W + (top + known.halves-g1.result.1) * W ^ 2) % P)
+      (bit_and-two-pow-sub-one 2 e2)
+    ∙ reduced-product x0 x1 x2 r.0 r.1 known.s1.result known.halves-e0.result.0 known.halves-e0.result.1
+        known.halves-e1.result.0 known.halves-e1.result.1 e2 known.halves-g0.result.0 known.halves-g0.result.1
+        known.halves-g1.result.0 known.halves-g1.result.1 known.requires.clamped.2 known.s1.is
+        (known.halves-e0.ensures.value.0 ∙ ap (λ n. n % W) known.d0.is)
+        (known.halves-e0.ensures.value.1 ∙ ap (λ n. n / W) known.d0.is)
+        (known.halves-e1.ensures.value.0 ∙ ap (λ n. (n + known.halves-e0.result.1) % W) known.d1.is)
+        (known.halves-e1.ensures.value.1 ∙ ap (λ n. (n + known.halves-e0.result.1) / W) known.d1.is)
+        (known.e2.is ∙ ap (λ n. n + known.halves-e1.result.1) known.d2.is)
+        known.halves-g0.ensures.value.0 known.halves-g0.ensures.value.1 known.halves-g1.ensures.value.0
+        known.halves-g1.ensures.value.1
+    ∙ ap (λ n. n * two r % P) sum
+
+pub poly1305_blocks-blocks-preserved {𝓁} : poly1305_blocks-blocks-preserved-goal {𝓁}
+poly1305_blocks-blocks-preserved known =
+    let rest = known.blocks.rest.now in
+    let block = known.split_at-block.result.0.now in
+    let long : 16 ≤ length rest = omega only (known.blocks-test.is, known.len.ensures.value) in
+    let is_block = known.split_at-block.ensures.front in
+    let size : length block ≡ 16 = ap length is_block ∙ length-take_of_le 16 rest long in
+    (known.poly1305_block-sum.ensures.reduced,
+     one-block (two known.args.r) (three known.blocks.sum) (three known.poly1305_block-sum.result % P)
+       (known.U8TOU64.result, known.U8TOU64-2.result) block rest known.split_at-block.result.1.now long is_block
+       known.split_at-block.ensures.rest
+       (two-words block known.U8TOU64.result known.U8TOU64-2.result size known.U8TOU64.ensures.value
+         known.U8TOU64-2.ensures.value)
+       known.poly1305_block-sum.ensures.value
+     ∙ known.blocks.invariant.1)
+
+-- ---- The tag
+
+pub poly1305_emit-returns {𝓁} : poly1305_emit-returns-goal {𝓁}
+poly1305_emit-returns known =
+    let h = known.args.h in
+    let n = known.args.nonce in
+    let over = known.over.result in
+    let t0 = known.halves-t0.result.0 in
+    let t1 = known.halves-t1.result.0 in
+    let full : three h % P + P * over ≡ three h =
+      reduced-all h.0 h.1 h.2 known.halves-c0.result.1 known.halves-c1.result.1 over known.ranges.h-field-0
+        known.ranges.h-field-1 known.requires known.halves-c0.ensures.value.1 known.halves-c1.ensures.value.1
+        known.over.is in
+    let words : t0 + t1 * W ≡ (three h + 5 * over + two n) % W ^ 2 =
+      with-nonce h.0 h.1 over n.0 n.1 known.halves-g0.result.0 known.halves-g0.result.1 known.halves-g1.result.0 t0
+        known.halves-t0.result.1 t1 known.halves-g0.ensures.value.0 known.halves-g0.ensures.value.1
+        known.halves-g1.ensures.value.0 known.halves-t0.ensures.value.0 known.halves-t0.ensures.value.1
+        known.halves-t1.ensures.value.0 h.2 in
+    let small : t0 < W = omega only (known.halves-t0.ensures.value.0) in
+    let small1 : t1 < W = omega only (known.halves-t1.ensures.value.0) in
+    known.to_le_bytes.ensures.value
+    ∙ ap (little_endian 16) (joined t0 t1 small small1)
+    ∙ same-bytes (t0 + t1 * W) (three h % P + two n)
+        (omega only (small, small1) ∙ words
+          ∙ lowest (three h % P) (three h + 5 * over) (three h) over (two n) full refl)
+
+-- ---- The key
+
+pub Poly1305_Init-invariant_of-result {𝓁} : Poly1305_Init-invariant_of-result-goal {𝓁}
+Poly1305_Init-invariant_of-result known =
+    record {
+      reduced = omega only;
+      clamped = cleared-small known.U8TOU64.result known.U8TOU64-2.result;
+      room = omega only;
+    }
+
+pub Poly1305_Init-returns {𝓁} : Poly1305_Init-returns-goal {𝓁}
+Poly1305_Init-returns known =
+    let key = known.args.key.now in
+    let size = known.ranges.key-length in
+    record {
+      is_r = cleared-is known.U8TOU64.result known.U8TOU64-2.result known.U8TOU64.range
+        ∙ ap clamp
+          (words-at key 0 known.U8TOU64.result known.U8TOU64-2.result (omega only size) known.U8TOU64.ensures.value
+            known.U8TOU64-2.ensures.value);
+      is_s = words-at key 16 known.U8TOU64-3.result known.U8TOU64-4.result (omega only size)
+        known.U8TOU64-3.ensures.value known.U8TOU64-4.ensures.value;
+      done = 0;
+      value = refl;
+      size = refl;
+      rest = refl;
+    }
+
+-- ---- A piece
+
+pub put-returns {𝓁} : put-returns-goal {𝓁}
+put-returns known =
+    known.end-target
+    ∙ put-is known.args.target.old known.args.source.now known.borrow-split_at_mut.new
+      known.split_at_mut.result.0.old known.split_at_mut.result.0.new known.split_at_mut.result.1.old
+      known.split_at_mut.result.1.new known.split_at_mut-2.result.0.new known.split_at_mut-2.result.1.old
+      known.split_at_mut-2.result.1.new known.args.at known.len.result known.len.ensures.value
+      known.split_at_mut.ensures.front known.split_at_mut.ensures.rest known.split_at_mut.ensures.writes_back
+      known.end-value-2.0 known.split_at_mut-2.ensures.rest
+      (known.end-value-2.1.0 ∙ known.split_at_mut-2.ensures.writes_back)
+      (known.end-value.0 ∙ known.copy_from_slice.ensures.value) known.end-value.1.0
+
+pub Poly1305_Update-returns-then-len-num {𝓁} : Poly1305_Update-returns-then-len-num-goal {𝓁}
+Poly1305_Update-returns-then-len-num known key message held =
+    let c = known.args.ctx.old in
+    let piece = known.args.inp.now in
+    let is_len : known.len-then-len-num.result ≡ length piece = known.len-then-len-num.ensures.value in
+    let after : POLY1305 = record {
+      h = c.h; r = c.r; nonce = c.nonce; «data» = known.borrow-put.new;
+      num = c.num + known.len-then-len-num.result; } in
+    subst (Holds key (message ++ piece)) (sym known.end-ctx)
+      (taken-short piece after held known.ranges.ctx-data-length
+        (omega only (known.if-len-num.is, known.len.ensures.value)) refl refl refl (ap (λ n. c.num + n) is_len)
+        known.put.ensures.value)
+
+pub Poly1305_Update-returns {𝓁} : Poly1305_Update-returns-goal {𝓁}
+Poly1305_Update-returns known key message held =
+    let c = known.args.ctx.old in
+    let num = c.num in
+    let piece = known.args.inp.now in
+    let rest = known.if-num-ne0.rest.now in
+    let room = known.ranges.ctx-invariant.room in
+    let enough : 16 - num ≤ length piece = omega only (known.if-len-num.is, known.len.ensures.value) in
+    let after : POLY1305 = record {
+      h = known.poly1305_blocks-h-2.result; r = c.r; nonce = c.nonce; «data» = known.borrow-put-2.new;
+      num = known.left.result; } in
+    let is_num : known.left.result ≡ length rest % 16 = known.left.is ∙ ap (λ n. n % 16) known.len-2.ensures.value in
+    let finish : (m : List ℕ) (k : ℕ) → length known.if-num-ne0.ctx-data ≡ 16 → length m ≡ 16 * k
+        → three known.if-num-ne0.ctx-h % P ≡ accumulate (key_r key) 0 k m → Holds key (m ++ rest) after
+      = λ m k size whole is_h.
+        taken-blocks m rest known.if-num-ne0.ctx-data (three known.if-num-ne0.ctx-h % P) k after held.is_r held.is_s
+          size whole is_h
+          (known.poly1305_blocks-h-2.ensures.value
+            ∙ ap (λ r. accumulate r (three known.if-num-ne0.ctx-h % P) (length rest / 16) rest) held.is_r)
+          is_num
+          (known.put-2.ensures.value
+            ∙ ap (paste 0 known.if-num-ne0.ctx-data)
+              (known.split_at.ensures.rest
+                ∙ ap (λ n. drop (n - known.left.result) rest) known.len-3.ensures.value)) in
+    let all : Holds key (message ++ piece) after = elim known.if-num-ne0.branch [
+      | inl way ↦
+        let first = way.split_at-first.result.0.now in
+        let buffer = way.borrow-put-then-num-ne0.new in
+        let is_first = way.split_at-first.ensures.front in
+        let fills : num + length first ≡ 16 =
+          omega only (room, ap length is_first, length-take_of_le (16 - num) piece enough) in
+        let (whole, is_h) = taken-filled first buffer (three way.poly1305_blocks-h.result % P) held
+          known.ranges.ctx-data-length fills way.put-then-num-ne0.ensures.value
+          way.ranges-returned-ctx-data.ctx-data-length way.poly1305_blocks-h.ensures.value in
+        let both : (message ++ first) ++ rest ≡ message ++ piece =
+          append_assoc message first rest
+          ∙ ap (λ it. message ++ it)
+            (ap₂ ◌++◌ is_first (ap (λ it. it.now) way.rest-is ∙ way.split_at-first.ensures.rest)
+            ∙ take-append-drop (16 - num) piece) in
+        subst (λ m. Holds key m after) both
+          (finish (message ++ first) (held.done + 1)
+            (ap length way.ctx-data-is ∙ way.ranges-returned-ctx-data.ctx-data-length) whole
+            (ap (λ h. three h % P) way.ctx-h-is ∙ is_h))
+      | inr way ↦
+        subst (λ it. Holds key (message ++ it) after) (ap (λ it. it.now) way.rest-is)
+          (finish message held.done (ap length way.ctx-data-is ∙ known.ranges.ctx-data-length)
+            (omega only (held.size, way.if-num-ne0.is)) (ap (λ h. three h % P) way.ctx-h-is ∙ held.value))
+    ] in
+    subst (Holds key (message ++ piece)) (sym known.end-ctx) all
+
+-- ---- The end
+
+pub Poly1305_Final-returns {𝓁} : Poly1305_Final-returns-goal {𝓁}
+Poly1305_Final-returns known key message held =
+    let c = known.args.ctx.now in
+    let num = c.num in
+    let room = known.ranges.ctx-invariant.room in
+    let all : three known.if-num-ne0.h % P ≡ accumulate (key_r key) 0 (blocks message) message =
+      elim known.if-num-ne0.branch [
+        | inl way ↦
+          let left = way.split_at.result.0.now in
+          let is_left = way.split_at.ensures.front in
+          let last = set way.borrow-put.new num 1 in
+          let m : ℕ × ℕ = (way.U8TOU64.result, way.U8TOU64-then-num-ne0.result) in
+          let size : length left ≡ num =
+            ap length is_left ∙ length-take_of_le num c.data (omega only (room, known.ranges.ctx-data-length)) in
+          let is_last : last ≡ take num c.data ++ 1 ∷ replicate (15 - num) 0 =
+            padded left way.borrow-put.new num size room way.put.ensures.value
+            ∙ ap (λ it. it ++ 1 ∷ replicate (15 - num) 0) is_left in
+          let is_m : two m ≡ _ =
+            two-words last way.U8TOU64.result way.U8TOU64-then-num-ne0.result
+              (length-set way.borrow-put.new num 1 ∙ way.ranges-returned-last.last-length) way.U8TOU64.ensures.value
+              way.U8TOU64-then-num-ne0.ensures.value in
+          ap (λ h. three h % P) way.h-is
+          ∙ last-block last m (three way.poly1305_block-h.result) held (omega only (way.if-num-ne0.is)) room is_last
+              is_m way.poly1305_block-h.ensures.value
+        | inr way ↦ ap (λ h. three h % P) way.h-is ∙ none-left held way.if-num-ne0.is
+      ] in
+    known.poly1305_emit.ensures.value ∙ ap₂ (λ a s. little_endian 16 (a + s)) all held.is_s

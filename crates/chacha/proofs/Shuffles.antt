@@ -1,0 +1,192 @@
+-- Copyright 2026 The chacha20-rattle and openssl-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What the shuffles of two vectors of 8 lanes make. The checker computes them once it sees the lanes one by one.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌
+from Rattle.chacha.specs.Rfc use add, add_words, serialize
+from Rattle.chacha.specs.Lanes use Rows, column, half, lane_of, row_bytes
+from native.List use get_elem?, get_or, length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+pub each : (P : ℕ → Type 0)
+    → P 0
+    → P 1
+    → P 2
+    → P 3
+    → P 4
+    → P 5
+    → P 6
+    → P 7
+    → (k : ℕ)
+    → k < 8
+    → P k
+each P p0 p1 p2 p3 p4 p5 p6 p7 zero below = p0
+each P p0 p1 p2 p3 p4 p5 p6 p7 (suc zero) below = p1
+each P p0 p1 p2 p3 p4 p5 p6 p7 (suc (suc zero)) below = p2
+each P p0 p1 p2 p3 p4 p5 p6 p7 (suc (suc (suc zero))) below = p3
+each P p0 p1 p2 p3 p4 p5 p6 p7 (suc (suc (suc (suc zero)))) below = p4
+each P p0 p1 p2 p3 p4 p5 p6 p7 (suc (suc (suc (suc (suc zero))))) below = p5
+each P p0 p1 p2 p3 p4 p5 p6 p7 (suc (suc (suc (suc (suc (suc zero)))))) below = p6
+each P p0 p1 p2 p3 p4 p5 p6 p7 (suc (suc (suc (suc (suc (suc (suc zero))))))) below = p7
+each P p0 p1 p2 p3 p4 p5 p6 p7 (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) below = absurd omega
+
+-- The same for the two halves
+pub both : (P : ℕ → Type 0) → P 0 → P 1 → (h : ℕ) → h < 2 → P h
+both P p0 p1 zero below = p0
+both P p0 p1 (suc zero) below = p1
+both P p0 p1 (suc (suc h)) below = absurd omega
+
+-- A vector, lane by lane
+abbrev pub lanes : (lane : ℕ → ℕ) → List ℕ
+lanes lane = lane 0 ∷ lane 1 ∷ lane 2 ∷ lane 3 ∷ lane 4 ∷ lane 5 ∷ lane 6 ∷ lane 7 ∷ []
+
+abbrev pub spelled : List ℕ → List ℕ
+spelled a = lanes (lane_of a)
+
+pub spell : (a : List ℕ) → length a ≡ 8 → a ≡ spelled a
+spell [] is = absurd omega
+spell (a0 ∷ []) is = absurd omega
+spell (a0 ∷ a1 ∷ []) is = absurd omega
+spell (a0 ∷ a1 ∷ a2 ∷ []) is = absurd omega
+spell (a0 ∷ a1 ∷ a2 ∷ a3 ∷ []) is = absurd omega
+spell (a0 ∷ a1 ∷ a2 ∷ a3 ∷ a4 ∷ []) is = absurd omega
+spell (a0 ∷ a1 ∷ a2 ∷ a3 ∷ a4 ∷ a5 ∷ []) is = absurd omega
+spell (a0 ∷ a1 ∷ a2 ∷ a3 ∷ a4 ∷ a5 ∷ a6 ∷ []) is = absurd omega
+spell (a0 ∷ a1 ∷ a2 ∷ a3 ∷ a4 ∷ a5 ∷ a6 ∷ a7 ∷ []) is = refl
+spell (a0 ∷ a1 ∷ a2 ∷ a3 ∷ a4 ∷ a5 ∷ a6 ∷ a7 ∷ x ∷ rest) is = absurd omega
+
+-- The lanes of `a` and then of `b` that `order` names
+abbrev pub mixed : (order a b : List ℕ) → List ℕ
+mixed order a b = lanes (λ i. get_or (a ++ b) (get_or order i 0) 0)
+
+-- The first halves of both, and the second halves
+abbrev pub front : List ℕ
+front = [ 0, 1, 2, 3, 8, 9, 10, 11 ]
+
+abbrev pub back : List ℕ
+back = [ 4, 5, 6, 7, 12, 13, 14, 15 ]
+
+-- In each half of the lanes, single lanes of both in turn, from the first two of the four or the last two
+abbrev ones_first : List ℕ
+ones_first = [ 0, 8, 1, 9, 4, 12, 5, 13 ]
+
+abbrev ones_last : List ℕ
+ones_last = [ 2, 10, 3, 11, 6, 14, 7, 15 ]
+
+-- The same with pairs
+abbrev pairs_first : List ℕ
+pairs_first = [ 0, 1, 8, 9, 4, 5, 12, 13 ]
+
+abbrev pairs_last : List ℕ
+pairs_last = [ 2, 3, 10, 11, 6, 7, 14, 15 ]
+
+-- The lanes of one vector in this order, and the orders that turn each row of 4 by 1, 2 or 3 places. The code's
+-- `swizzle` takes its vector twice.
+abbrev pub swizzled : (order a : List ℕ) → List ℕ
+swizzled order a = lanes (λ i. lane_of a (get_or order i 0))
+
+abbrev pub by_1 : List ℕ
+by_1 = [ 1, 2, 3, 0, 5, 6, 7, 4 ]
+
+abbrev pub by_2 : List ℕ
+by_2 = [ 2, 3, 0, 1, 6, 7, 4, 5 ]
+
+abbrev pub by_3 : List ℕ
+by_3 = [ 3, 0, 1, 2, 7, 4, 5, 6 ]
+
+pub is_by_1 : (a : List ℕ) → length a ≡ 8 → mixed by_1 a a ≡ swizzled by_1 a
+is_by_1 a is i = mixed by_1 (spell a is i) (spell a is i)
+
+pub is_by_2 : (a : List ℕ) → length a ≡ 8 → mixed by_2 a a ≡ swizzled by_2 a
+is_by_2 a is i = mixed by_2 (spell a is i) (spell a is i)
+
+pub is_by_3 : (a : List ℕ) → length a ≡ 8 → mixed by_3 a a ≡ swizzled by_3 a
+is_by_3 a is i = mixed by_3 (spell a is i) (spell a is i)
+
+-- ---- Rows to columns
+
+-- What `columns` returns, by the vectors of its last step, of the one before, and by the rows
+abbrev pub from_fours : (low0 low1 low2 low3 high0 high1 high2 high3 : List ℕ) → List (List ℕ)
+from_fours low0 low1 low2 low3 high0 high1 high2 high3 =
+    mixed front low0 high0 ∷ mixed front low1 high1 ∷ mixed front low2 high2 ∷ mixed front low3 high3
+    ∷ mixed back low0 high0 ∷ mixed back low1 high1 ∷ mixed back low2 high2 ∷ mixed back low3 high3 ∷ []
+
+abbrev pub from_twos : (ab0 ab2 cd0 cd2 ef0 ef2 gh0 gh2 : List ℕ) → List (List ℕ)
+from_twos ab0 ab2 cd0 cd2 ef0 ef2 gh0 gh2 =
+    from_fours (mixed pairs_first ab0 cd0) (mixed pairs_last ab0 cd0) (mixed pairs_first ab2 cd2)
+      (mixed pairs_last ab2 cd2) (mixed pairs_first ef0 gh0) (mixed pairs_last ef0 gh0) (mixed pairs_first ef2 gh2)
+      (mixed pairs_last ef2 gh2)
+
+abbrev pub from_rows : (a b c d e f g h : List ℕ) → List (List ℕ)
+from_rows a b c d e f g h =
+    from_twos (mixed ones_first a b) (mixed ones_last a b) (mixed ones_first c d) (mixed ones_last c d)
+      (mixed ones_first e f) (mixed ones_last e f) (mixed ones_first g h) (mixed ones_last g h)
+
+pub turned : (a b c d e f g h : List ℕ)
+    → length a ≡ 8
+    → length b ≡ 8
+    → length c ≡ 8
+    → length d ≡ 8
+    → length e ≡ 8
+    → length f ≡ 8
+    → length g ≡ 8
+    → length h ≡ 8
+    → (k : ℕ)
+    → k < 8
+    → get_elem? (from_rows a b c d e f g h) k ≡ some (column a b c d e f g h k)
+turned a b c d e f g h is_a is_b is_c is_d is_e is_f is_g is_h k below =
+    (λ i. get_elem?
+      (from_rows (spell a is_a i) (spell b is_b i) (spell c is_c i) (spell d is_d i) (spell e is_e i) (spell f is_f i)
+        (spell g is_g i) (spell h is_h i))
+      k)
+    ∙ each
+        (λ k.
+          get_elem?
+            (from_rows (spelled a) (spelled b) (spelled c) (spelled d) (spelled e) (spelled f) (spelled g) (spelled h))
+            k
+          ≡ some (column a b c d e f g h k))
+        refl refl refl refl refl refl refl refl k below
+
+-- ---- The rows of two blocks
+
+-- The last step of the block function, where each of `a`, `b`, `c` and `d` is a sum in every lane
+pub sums_by : (h : ℕ) (s t sum : Rows)
+    → ((k : ℕ) → lane_of sum.a k ≡ add (lane_of t.a k) (lane_of s.a k))
+    → ((k : ℕ) → lane_of sum.b k ≡ add (lane_of t.b k) (lane_of s.b k))
+    → ((k : ℕ) → lane_of sum.c k ≡ add (lane_of t.c k) (lane_of s.c k))
+    → ((k : ℕ) → lane_of sum.d k ≡ add (lane_of t.d k) (lane_of s.d k))
+    → half sum h ≡ add_words (half t h) (half s h)
+unfolding add_words
+sums_by h s t sum is_a is_b is_c is_d i = record {
+  w0 = is_a (4 * h) i; w1 = is_a (4 * h + 1) i; w2 = is_a (4 * h + 2) i; w3 = is_a (4 * h + 3) i;
+  w4 = is_b (4 * h) i; w5 = is_b (4 * h + 1) i; w6 = is_b (4 * h + 2) i; w7 = is_b (4 * h + 3) i;
+  w8 = is_c (4 * h) i; w9 = is_c (4 * h + 1) i; w10 = is_c (4 * h + 2) i; w11 = is_c (4 * h + 3) i;
+  w12 = is_d (4 * h) i; w13 = is_d (4 * h + 1) i; w14 = is_d (4 * h + 2) i; w15 = is_d (4 * h + 3) i;
+}
+
+-- Half 0, as bytes
+pub first_half : (s : Rows)
+    → length s.a ≡ 8
+    → length s.b ≡ 8
+    → length s.c ≡ 8
+    → length s.d ≡ 8
+    → row_bytes (mixed front s.a s.b) ++ row_bytes (mixed front s.c s.d) ≡ serialize (half s 0)
+unfolding serialize
+first_half s is_a is_b is_c is_d i =
+    row_bytes (mixed front (spell s.a is_a i) (spell s.b is_b i))
+    ++ row_bytes (mixed front (spell s.c is_c i) (spell s.d is_d i))
+
+-- Half 1, as bytes
+pub second_half : (s : Rows)
+    → length s.a ≡ 8
+    → length s.b ≡ 8
+    → length s.c ≡ 8
+    → length s.d ≡ 8
+    → row_bytes (mixed back s.a s.b) ++ row_bytes (mixed back s.c s.d) ≡ serialize (half s 1)
+unfolding serialize
+second_half s is_a is_b is_c is_d i =
+    row_bytes (mixed back (spell s.a is_a i) (spell s.b is_b i))
+    ++ row_bytes (mixed back (spell s.c is_c i) (spell s.d is_d i))

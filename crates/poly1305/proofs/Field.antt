@@ -1,0 +1,80 @@
+-- Copyright 2026 The openssl-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Lemmas on numbers modulo P = 2 ^ 130 - 5 in words of 64 bits.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.poly1305.specs.Rfc use P
+from native.Nat use mul-le-mul
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+abbrev pub W : ℕ
+W = 2 ^ 64
+
+-- ---- Sizes, so that no sum or product is too large for its word
+
+pub below : (a b m n : ℕ) → a ≤ m → b ≤ n → a * b ≤ m * n
+below a b m n small small2 = mul-le-mul small small2
+
+-- ---- The product
+
+-- Multiples of P don't matter.
+pub without : (x y q : ℕ) → x + P * q ≡ y → x % P ≡ y % P
+without x y q is = omega is
+
+-- The product, where 2 ^ 130 is replaced by 5. Here r is r0 + 4 * k * 2 ^ 64.
+product : (h0 h1 h2 r0 k : ℕ) →
+    (h0 * r0 + h1 * (5 * k)) + (h0 * (4 * k) + h1 * r0 + h2 * (5 * k)) * W + h2 * r0 * (W * W)
+      + P * (h1 * k + h2 * k * W)
+    ≡ (h0 + h1 * W + h2 * (W * W)) * (r0 + (4 * k) * W)
+product h0 h1 h2 r0 k = omega
+
+-- The steps of the code for one block. x is the sum of h, m and the bit above it, in words, d the product as
+-- above, e that product in words, and g the result.
+pub reduced-product : (x0 x1 x2 r0 r1 s1 e0 f0 e1 f1 e2 g0 k0 g1 k1 : ℕ) →
+    r1 % 4 ≡ 0 → s1 ≡ r1 + r1 / 4 →
+    e0 ≡ (x0 * r0 + x1 * s1) % W → f0 ≡ (x0 * r0 + x1 * s1) / W →
+    e1 ≡ (x0 * r1 + x1 * r0 + x2 * s1 + f0) % W → f1 ≡ (x0 * r1 + x1 * r0 + x2 * s1 + f0) / W →
+    e2 ≡ x2 * r0 + f1 →
+    g0 ≡ (e0 + 5 * (e2 / 4)) % W → k0 ≡ (e0 + 5 * (e2 / 4)) / W →
+    g1 ≡ (e1 + k0) % W → k1 ≡ (e1 + k0) / W →
+    (g0 + g1 * W + (e2 % 4 + k1) * W ^ 2) % P ≡ (x0 + x1 * W + x2 * W ^ 2) * (r0 + r1 * W) % P
+reduced-product x0 x1 x2 r0 r1 s1 e0 f0 e1 f1 e2 g0 k0 g1 k1 four is_s1 is_e0 is_f0 is_e1 is_f1 is_e2 is_g0 is_k0
+    is_g1 is_k1 =
+    let k = r1 / 4 in
+    let is_r1 : r1 ≡ 4 * k = omega only four in
+    let is_s : s1 ≡ 5 * k = omega only (is_s1, is_r1) in
+    let d0 = x0 * r0 + x1 * s1 in
+    let d1 = x0 * r1 + x1 * r0 + x2 * s1 in
+    let d2 = x2 * r0 in
+    let words : e0 + e1 * W + e2 * W ^ 2 ≡ d0 + d1 * W + d2 * W ^ 2 =
+      omega only (is_e0, is_f0, is_e1, is_f1, is_e2) in
+    let folded : g0 + g1 * W + (e2 % 4 + k1) * W ^ 2 + P * (e2 / 4) ≡ e0 + e1 * W + e2 * W ^ 2 =
+      omega only (is_g0, is_k0, is_g1, is_k1) in
+    let all : d0 + d1 * W + d2 * W ^ 2 + P * (x1 * k + x2 * k * W)
+        ≡ (x0 + x1 * W + x2 * W ^ 2) * (r0 + r1 * W) =
+      (λ i. (x0 * r0 + x1 * is_s i) + (x0 * is_r1 i + x1 * r0 + x2 * is_s i) * W + x2 * r0 * W ^ 2
+        + P * (x1 * k + x2 * k * W))
+      ∙ product x0 x1 x2 r0 k ∙ λ i. (x0 + x1 * W + x2 * W ^ 2) * (r0 + sym is_r1 i * W) in
+    without (g0 + g1 * W + (e2 % 4 + k1) * W ^ 2) (e0 + e1 * W + e2 * W ^ 2) (e2 / 4) folded
+    ∙ ap (λ n. n % P) words
+    ∙ without (d0 + d1 * W + d2 * W ^ 2) ((x0 + x1 * W + x2 * W ^ 2) * (r0 + r1 * W)) (x1 * k + x2 * k * W) all
+
+-- ---- The end
+
+-- h is below 2 * P, and `over` is 1 if it is at least P. Then 5 more in the lowest 128 bits are P less.
+pub reduced-all : (h0 h1 h2 c0 c1 over : ℕ) → h0 < W → h1 < W → h2 ≤ 4 →
+    c0 ≡ (h0 + 5) / W → c1 ≡ (h1 + c0) / W → over ≡ (h2 + c1) / 4 →
+    (h0 + h1 * W + h2 * W ^ 2) % P + P * over ≡ h0 + h1 * W + h2 * W ^ 2
+reduced-all h0 h1 h2 c0 c1 over small small1 small2 is_c0 is_c1 is_over = omega
+
+pub lowest : (x y z over s : ℕ) → x + P * over ≡ z → y ≡ z + 5 * over → (y + s) % W ^ 2 ≡ (x + s) % W ^ 2
+lowest x y z over s is is_y = omega only (is, is_y)
+
+-- The words of the sum with s
+pub with-nonce : (h0 h1 over n0 n1 g0 k0 g1 t0 k1 t1 : ℕ) →
+    g0 ≡ (h0 + 5 * over) % W → k0 ≡ (h0 + 5 * over) / W → g1 ≡ (h1 + k0) % W →
+    t0 ≡ (g0 + n0) % W → k1 ≡ (g0 + n0) / W → t1 ≡ (g1 + k1 + n1) % W →
+    (h2 : ℕ) → t0 + t1 * W ≡ (h0 + h1 * W + h2 * W ^ 2 + 5 * over + (n0 + n1 * W)) % W ^ 2
+with-nonce h0 h1 over n0 n1 g0 k0 g1 t0 k1 t1 is_g0 is_k0 is_g1 is_t0 is_k1 is_t1 h2 =
+    omega only (is_g0, is_k0, is_g1, is_t0, is_k1, is_t1)

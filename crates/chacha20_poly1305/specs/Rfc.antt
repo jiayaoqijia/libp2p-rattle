@@ -1,0 +1,57 @@
+-- Copyright 2026 The openssl-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The AEAD of RFC 8439, as its sections 2.6 and 2.8 define it. The names are those of the RFC's pseudocode. All
+-- arguments are lists of bytes. ChaCha20 and Poly1305 have files of their own, for sections 2.1 to 2.5.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌-◌, ◌^◌, ◌≤◌
+from Rattle.chacha.specs.Rfc use chacha20_block, chacha20_encrypt
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.poly1305.specs.Rfc use poly1305_mac
+from native.Bool use eqb
+from native.List use length, replicate, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- Section 2.6: the key for Poly1305 is the first half of block 0.
+
+abbrev pub poly1305_key_gen : (key nonce : List ℕ) → List ℕ
+poly1305_key_gen key nonce = take 32 (chacha20_block key 0 nonce)
+
+-- Section 2.8: what the tag is computed from. `pad16 x` is the zeros that fill up the last 16 bytes of x, and each
+-- length takes 8 bytes, the least significant one first.
+
+abbrev pub pad16 : List ℕ → List ℕ
+pad16 x = replicate ((16 - length x % 16) % 16) 0
+
+abbrev pub mac_data : (aad ciphertext : List ℕ) → List ℕ
+mac_data aad ciphertext =
+    aad ++ pad16 aad ++ ciphertext ++ pad16 ciphertext ++ little_endian 8 (length aad)
+    ++ little_endian 8 (length ciphertext)
+
+unfoldable pub tag : (key nonce aad ciphertext : List ℕ) → List ℕ
+tag key nonce aad ciphertext = poly1305_mac (poly1305_key_gen key nonce) (mac_data aad ciphertext)
+
+-- Section 2.8.1: the ciphertext and the tag. The RFC makes the nonce of 12 bytes from a constant and an IV.
+
+abbrev pub chacha20_aead_encrypt : (key nonce aad plaintext : List ℕ) → List ℕ × List ℕ
+chacha20_aead_encrypt key nonce aad plaintext =
+    let ciphertext = chacha20_encrypt key 1 nonce plaintext in (ciphertext, tag key nonce aad ciphertext)
+
+-- Decryption gives the plaintext if the tag is right, and otherwise nothing.
+
+unfoldable pub same : List ℕ → List ℕ → Bool
+same [] [] = true
+same (x ∷ xs) (y ∷ ys) = eqb x y && same xs ys
+same _ _ = false
+
+abbrev pub chacha20_aead_decrypt : (key nonce aad ciphertext received : List ℕ) → Option (List ℕ)
+chacha20_aead_decrypt key nonce aad ciphertext received =
+    cond (same received (tag key nonce aad ciphertext)) (some (chacha20_encrypt key 1 nonce ciphertext)) none
+
+-- A plaintext has at most 64 * (2 ^ 32 - 1) bytes, so that the blocks from 1 on have numbers of 32 bits. The RFC also
+-- allows additional data of up to 2 ^ 64 - 1 bytes, and no slice is longer.
+
+abbrev pub P_MAX : ℕ
+P_MAX = 274877906880

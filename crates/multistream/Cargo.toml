@@ -1,0 +1,12 @@
+[package]
+name = "multistream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+p2p_wire = { path = "../p2p_wire" }

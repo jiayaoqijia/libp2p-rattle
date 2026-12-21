@@ -1,0 +1,21 @@
+// The crate's root in the builds with proofs, where `lib.rs` can't say this: all
+// functions here end, and none of them panics.
+
+#![dialect(Rust)]
+#![total]
+#![targets("x86_64-linux")]
+
+mod config;
+mod peer;
+mod random;
+mod records;
+mod router;
+mod score;
+
+pub use config::{Clock, Config, ScoreConfig, TopicConfig, decay};
+pub use peer::Version;
+pub use records::{MessageId, Verdict};
+pub use router::{Event, Gossipsub, Rules};
+
+/// The names of the protocol, the newest first.
+pub const PROTOCOLS: [&[u8]; 3] = [b"/meshsub/1.2.0", b"/meshsub/1.1.0", b"/meshsub/1.0.0"];

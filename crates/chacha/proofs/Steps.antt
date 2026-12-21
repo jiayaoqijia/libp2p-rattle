@@ -1,0 +1,53 @@
+-- Copyright 2026 The chacha20-rattle and openssl-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The rounds, as the code takes them step by step
+
+from Prim.Native.Nat use bit_xor, ℕ
+from Rattle.chacha.specs.Rfc use Words, add, double_round, quarter_round, rotate
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+pub quarter_by : (a b c d a1 d1 c1 b1 a2 d2 c2 b2 : ℕ)
+    → a1 ≡ add a b
+    → d1 ≡ rotate 16 (bit_xor d a1)
+    → c1 ≡ add c d1
+    → b1 ≡ rotate 12 (bit_xor b c1)
+    → a2 ≡ add a1 b1
+    → d2 ≡ rotate 8 (bit_xor d1 a2)
+    → c2 ≡ add c1 d2
+    → b2 ≡ rotate 7 (bit_xor b1 c2)
+    → (a2, b2, c2, d2) ≡ quarter_round a b c d
+unfolding quarter_round
+quarter_by a b c d a1 d1 c1 b1 a2 d2 c2 b2 is_a1 is_d1 is_c1 is_b1 is_a2 is_d2 is_c2 is_b2 =
+    rw (is_b2, is_c2, is_d2, is_a2, is_b1, is_c1, is_d1, is_a1) refl
+
+abbrev pub Four : Type 0
+Four = ℕ × ℕ × ℕ × ℕ
+
+-- The state after the diagonals, and before them
+abbrev pub from_diagonals : (p q r s : Four) → Words
+from_diagonals p q r s = record {
+  w0 = p.0; w1 = q.0; w2 = r.0; w3 = s.0;
+  w4 = s.1; w5 = p.1; w6 = q.1; w7 = r.1;
+  w8 = r.2; w9 = s.2; w10 = p.2; w11 = q.2;
+  w12 = q.3; w13 = r.3; w14 = s.3; w15 = p.3;
+}
+
+abbrev pub diagonals : (p q r s : Four) → Words
+diagonals p q r s =
+    from_diagonals (quarter_round p.0 q.1 r.2 s.3) (quarter_round q.0 r.1 s.2 p.3) (quarter_round r.0 s.1 p.2 q.3)
+      (quarter_round s.0 p.1 q.2 r.3)
+
+pub double_by : (s : Words) (a b c d p q r t : Four)
+    → a ≡ quarter_round s.w0 s.w4 s.w8 s.w12
+    → b ≡ quarter_round s.w1 s.w5 s.w9 s.w13
+    → c ≡ quarter_round s.w2 s.w6 s.w10 s.w14
+    → d ≡ quarter_round s.w3 s.w7 s.w11 s.w15
+    → p ≡ quarter_round a.0 b.1 c.2 d.3
+    → q ≡ quarter_round b.0 c.1 d.2 a.3
+    → r ≡ quarter_round c.0 d.1 a.2 b.3
+    → t ≡ quarter_round d.0 a.1 b.2 c.3
+    → from_diagonals p q r t ≡ double_round s
+unfolding double_round
+double_by s a b c d p q r t is_a is_b is_c is_d is_p is_q is_r is_t =
+    (λ i. from_diagonals (is_p i) (is_q i) (is_r i) (is_t i)) ∙ λ i. diagonals (is_a i) (is_b i) (is_c i) (is_d i)

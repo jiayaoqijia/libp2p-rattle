@@ -1,0 +1,20 @@
+-- Copyright 2026 The openssl-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What the loop keeps, and why it ends.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌-◌, ◌≤◌
+from Rattle.chacha20_poly1305.crate.given use same-given
+from Rattle.chacha20_poly1305.specs.Rfc use same as same_bytes
+from native.Bool use eqb
+from native.List use take
+from std.Path use ◌≡◌
+
+abbrev pub same {𝓁} : same-given {𝓁, _}
+same = record {
+  loop-i = λ now. (now.i ≤ 16) × (eqb now.differ 0 ≡ same_bytes (take now.i now.a.now) (take now.i now.b.now));
+  loop-i-measure = λ now. 16 - now.i;
+}

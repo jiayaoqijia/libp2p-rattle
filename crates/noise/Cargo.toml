@@ -1,0 +1,16 @@
+[package]
+name = "noise"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chacha20_poly1305 = { path = "../chacha20_poly1305" }
+p2p_address = { path = "../p2p_address" }
+p2p_sha256 = { path = "../p2p_sha256" }
+p2p_wire = { path = "../p2p_wire" }
+x25519 = { path = "../x25519" }

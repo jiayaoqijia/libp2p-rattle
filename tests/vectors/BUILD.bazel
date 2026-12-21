@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "vectors",
+    root = "src/never_panics.rt",
+    o3 = True,
+    whole_program = True,
+    deps = [
+        "//crates/chacha20_poly1305",
+        "//crates/noise",
+        "@rattle//library/std",
+    ],
+)

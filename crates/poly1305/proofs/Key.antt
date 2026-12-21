@@ -1,0 +1,32 @@
+-- Copyright 2026 The openssl-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- r, whose two words are cleared one by one.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.poly1305.specs.Internal use Clamped, two
+from Rattle.poly1305.specs.Rfc use clamp
+from native.Bits use bit_and-div-two-pow, bit_and-le_right, bit_and-mod-two-pow, bit_and-zero
+from std.Path use ap₂, ◌∙◌, ◌≡◌
+
+-- What the code keeps of the two words
+abbrev pub cleared : ℕ → ℕ → ℕ × ℕ
+cleared low high = (bit_and low 0x0ffffffc0fffffff, bit_and high 0x0ffffffc0ffffffc)
+
+pub cleared-is : (low high : ℕ) → low < 2 ^ 64 → two (cleared low high) ≡ clamp (low + high * 2 ^ 64)
+cleared-is low high small =
+    let n = low + high * 2 ^ 64 in
+    let front : clamp n % 2 ^ 64 ≡ bit_and low 0x0ffffffc0fffffff =
+      bit_and-mod-two-pow 64 n 0x0ffffffc0ffffffc0ffffffc0fffffff
+      ∙ ap₂ bit_and {x = n % 2 ^ 64} {y = low} (omega only small) (omega only) in
+    let back : clamp n / 2 ^ 64 ≡ bit_and high 0x0ffffffc0ffffffc =
+      bit_and-div-two-pow 64 n 0x0ffffffc0ffffffc0ffffffc0fffffff
+      ∙ ap₂ bit_and {x = n / 2 ^ 64} {y = high} (omega only small) (omega only) in
+    omega only (front, back)
+
+pub cleared-small : (low high : ℕ) → Clamped (cleared low high)
+cleared-small low high =
+    (omega only (bit_and-le_right low 0x0ffffffc0fffffff),
+     omega only (bit_and-le_right high 0x0ffffffc0ffffffc),
+     bit_and-mod-two-pow 2 high 0x0ffffffc0ffffffc
+     ∙ ap₂ bit_and {x = high % 2 ^ 2} {y = high % 2 ^ 2} (omega only) (omega only) ∙ bit_and-zero (high % 2 ^ 2))

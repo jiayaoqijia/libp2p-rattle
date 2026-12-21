@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "peer",
+    root = "src/never_panics.rt",
+    o3 = True,
+    whole_program = True,
+    deps = [
+        "//crates/gossipsub",
+        "//crates/identify",
+        "//crates/noise",
+        "//crates/p2p_address",
+        "//crates/p2p_connection",
+        "//crates/p2p_sha256",
+        "//crates/p2p_snappy",
+        "//crates/p2p_wire",
+        "//crates/yamux",
+        "@rattle//library/std",
+    ],
+)

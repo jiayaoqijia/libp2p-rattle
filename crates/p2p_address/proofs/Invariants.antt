@@ -1,0 +1,51 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.p2p_address.crate.given use
+    base58-convert-given, keys-impl-PublicKey-from_message-given, keys-put_integer-given, keys-reduced-given,
+    multiaddr-impl-Multiaddr-from_bytes-given, multiaddr-put_decimal-given, multiaddr-put_hex-given
+from RattleGenerated.Prelude use length, ⊤, ◌≤◌
+
+abbrev pub multiaddr-put_decimal {𝓁} : multiaddr-put_decimal-given {𝓁, _}
+multiaddr-put_decimal = record {
+  loop-left = λ now. ⊤;
+  loop-left-measure = λ now. now.left;
+  loop-digit = λ now. ⊤;
+}
+
+abbrev pub multiaddr-impl-Multiaddr-from_bytes {𝓁} : multiaddr-impl-Multiaddr-from_bytes-given {𝓁, _}
+multiaddr-impl-Multiaddr-from_bytes = record {
+  loop-rest = λ now. ⊤;
+  loop-rest-measure = λ now. length now.rest;
+}
+
+abbrev pub base58-convert {𝓁} : base58-convert-given {𝓁, _}
+base58-convert = record {
+  loop-digit = λ now. ⊤;
+  loop-place = λ now. ⊤;
+  loop-carry = λ now. ⊤;
+  loop-carry-measure = λ now. now.left;
+}
+
+abbrev pub keys-impl-PublicKey-from_message {𝓁} : keys-impl-PublicKey-from_message-given {𝓁, _}
+keys-impl-PublicKey-from_message = record {
+  loop-rest = λ now. ⊤;
+  loop-rest-measure = λ now. length now.rest;
+}
+
+abbrev pub keys-reduced {𝓁} : keys-reduced-given {𝓁, _}
+keys-reduced = record {
+  loop-i = λ now. (now.i ≤ 32) × (now.borrow ≤ 1);
+  loop-i-measure = λ now. now.i;
+}
+
+abbrev pub keys-put_integer {𝓁} : keys-put_integer-given {𝓁, _}
+keys-put_integer = record {
+  loop-digits = λ now. ⊤;
+  loop-digits-measure = λ now. length now.digits;
+}
+
+abbrev pub multiaddr-put_hex {𝓁} : multiaddr-put_hex-given {𝓁, _}
+multiaddr-put_hex = record {
+  loop-shift = λ now. ⊤;
+}

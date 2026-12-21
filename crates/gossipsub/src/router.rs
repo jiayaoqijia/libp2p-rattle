@@ -1,0 +1,1296 @@
+// gossipsub v1.1, with the `IDONTWANT` of v1.2: messages go to a few peers in each topic,
+// the mesh, and others hear of them by their names. RPCs and the time come in, and RPCs and
+// events go out.
+//
+// The code learns from all the clients, and `docs/DESIGN.md` says which idea is whose.
+
+use crate::config::{Config, TopicConfig};
+use crate::peer::{Peer, Version};
+use crate::random::Random;
+use crate::records::{MessageId, Record, Records, Verdict};
+use crate::score::{shrink, surplus};
+use p2p_address::PeerId;
+use p2p_wire::{BadMessage, Field, next_field};
+
+/// What the network's rules decide.
+pub trait Rules {
+    /// The name of a message.
+    fn message_id(&self, topic: &[u8], data: &[u8]) -> MessageId;
+    /// Whether a topic exists. What peers say of others isn't kept.
+    fn is_topic(&self, topic: &[u8]) -> bool;
+}
+
+/// What the user of the library has to know.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Event {
+    /// A new message, which waits for a call of `report`.
+    Message {
+        id: MessageId,
+        topic: Vec<u8>,
+        data: Vec<u8>,
+        from: PeerId,
+    },
+    /// A peer has joined or left a topic.
+    Subscribed(PeerId, Vec<u8>),
+    Unsubscribed(PeerId, Vec<u8>),
+}
+
+/// The longest time in milliseconds that a peer can make this side wait: a day.
+const LONGEST_BACKOFF: u64 = 86_400_000;
+
+/// How many messages wait at most for a peer that has promised them.
+const MOST_PROMISES: usize = 4096;
+
+struct Topic {
+    name: Vec<u8>,
+    config: TopicConfig,
+    /// Whether this side is subscribed.
+    joined: bool,
+    /// The numbers of the peers that send each other everything.
+    mesh: Vec<u64>,
+    /// Who can't be in the mesh before some time.
+    backoff: Vec<(PeerId, u64)>,
+    /// Whom messages are sent to if this side isn't subscribed, and when it last was so.
+    fanout: Vec<u64>,
+    published: u64,
+}
+
+pub struct Gossipsub {
+    config: Config,
+    random: Random,
+    topics: Vec<Topic>,
+    peers: Vec<Peer>,
+    records: Records,
+    /// Who has promised which message until when.
+    promises: Vec<(u64, MessageId, u64)>,
+    events: Vec<Event>,
+    /// How many connections and heartbeats there were.
+    connections: u64,
+    beat: u64,
+    decayed: u64,
+}
+
+/// The list without one number.
+fn without(list: &[u64], number: u64) -> Vec<u64> {
+    let mut out = Vec::new();
+    for item in list {
+        if *item != number {
+            out.push(*item);
+        }
+    }
+    out
+}
+
+/// Takes the ids out of a control message in which they have this field's number. Those
+/// that don't have 20 bytes are none of Ethereum's.
+fn read_ids(message: &[u8], number: u64, most: usize) -> Result<Vec<MessageId>, BadMessage> {
+    let mut ids = Vec::new();
+    let mut rest = message;
+    for _ in 0..message.len() {
+        let Some((field, after)) = next_field(rest)? else {
+            break;
+        };
+        rest = after;
+        if let Field::Bytes(found, bytes) = field {
+            if found == number && bytes.len() == 20 && ids.len() < most {
+                if let Some(id) = bytes.first_chunk::<20>() {
+                    ids.push(*id);
+                }
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// The topic in a control message, and the number in its field 3, which is a time in
+/// seconds.
+fn read_topic(message: &[u8]) -> Result<(&[u8], Option<u64>), BadMessage> {
+    let mut topic = &message[..0];
+    let mut seconds = None;
+    let mut rest = message;
+    for _ in 0..message.len() {
+        let Some((field, after)) = next_field(rest)? else {
+            break;
+        };
+        rest = after;
+        match field {
+            Field::Bytes(1, bytes) => topic = bytes,
+            Field::Number(3, value) => seconds = Some(value),
+            _ => {}
+        }
+    }
+    Ok((topic, seconds))
+}
+
+impl Gossipsub {
+    /// `seed` has to be random and secret.
+    pub fn new(config: Config, seed: &[u8; 32], now: u64) -> Gossipsub {
+        Gossipsub {
+            config,
+            random: Random::new(seed),
+            topics: Vec::new(),
+            peers: Vec::new(),
+            records: Records::new(seed),
+            promises: Vec::new(),
+            events: Vec::new(),
+            connections: 0,
+            beat: 0,
+            decayed: now,
+        }
+    }
+
+    /// The events since the last call.
+    pub fn take_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// The RPCs since the last call, without a length before them.
+    pub fn take_rpcs(&mut self) -> Vec<(PeerId, Vec<u8>)> {
+        let mut out = Vec::new();
+        for peer in self.peers.iter_mut() {
+            let id = peer.id;
+            for rpc in peer.take_rpcs() {
+                out.push((id, rpc));
+            }
+        }
+        out
+    }
+
+    // Looking up.
+
+    /// The place of a peer that is connected.
+    fn place(&self, id: &PeerId) -> Option<usize> {
+        let mut place = 0usize;
+        for peer in &self.peers {
+            if peer.left.is_none() && peer.id == *id {
+                return Some(place);
+            }
+            place = place.saturating_add(1);
+        }
+        None
+    }
+
+    fn numbered(&mut self, number: u64) -> Option<&mut Peer> {
+        for peer in self.peers.iter_mut() {
+            if peer.number == number && peer.left.is_none() {
+                return Some(peer);
+            }
+        }
+        None
+    }
+
+    fn topic(&self, name: &[u8]) -> Option<usize> {
+        let mut place = 0usize;
+        for topic in &self.topics {
+            if &topic.name[..] == name {
+                return Some(place);
+            }
+            place = place.saturating_add(1);
+        }
+        None
+    }
+
+    /// The place of a topic, which is added if there is room.
+    fn topic_or_new(&mut self, name: &[u8]) -> Option<usize> {
+        if let Some(place) = self.topic(name) {
+            return Some(place);
+        }
+        if self.topics.len() >= self.config.most_topics {
+            return None;
+        }
+        self.topics.push(Topic {
+            name: name.to_vec(),
+            config: TopicConfig::neutral(),
+            joined: false,
+            mesh: Vec::new(),
+            backoff: Vec::new(),
+            fanout: Vec::new(),
+            published: 0,
+        });
+        Some(self.topics.len().saturating_sub(1))
+    }
+
+    fn score_at(&self, place: usize, now: u64) -> f64 {
+        let Some(peer) = self.peers.get(place) else {
+            return 0.0;
+        };
+        let scores = &self.config.scores;
+        let mut score = 0.0;
+        for counters in &peer.counters {
+            if let Some(topic) = self.topics.get(counters.topic) {
+                score += counters.score(&topic.config, now);
+            }
+        }
+        if scores.topic_cap > 0.0 && score > scores.topic_cap {
+            score = scores.topic_cap;
+        }
+        score += peer.application * scores.application_weight;
+        if !peer.ip.is_empty() {
+            let mut same = 0.0;
+            for other in &self.peers {
+                if other.left.is_none() && other.ip == peer.ip {
+                    same += 1.0;
+                }
+            }
+            score += surplus(same, scores.colocation_threshold) * scores.colocation_weight;
+        }
+        score + surplus(peer.behaviour, scores.behaviour_threshold) * scores.behaviour_weight
+    }
+
+    /// The score of a peer that is connected.
+    pub fn score(&self, id: &PeerId, now: u64) -> Option<f64> {
+        let place = self.place(id)?;
+        Some(self.score_at(place, now))
+    }
+
+    /// The topics that this side is subscribed to.
+    pub fn subscriptions(&self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for topic in &self.topics {
+            if topic.joined {
+                out.push(topic.name.clone());
+            }
+        }
+        out
+    }
+
+    pub fn is_subscribed(&self, name: &[u8]) -> bool {
+        match self.topic(name) {
+            Some(place) => match self.topics.get(place) {
+                Some(topic) => topic.joined,
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    /// The peers in the mesh of a topic.
+    pub fn mesh(&self, name: &[u8]) -> Vec<PeerId> {
+        let mut out = Vec::new();
+        if let Some(place) = self.topic(name) {
+            if let Some(topic) = self.topics.get(place) {
+                for peer in &self.peers {
+                    if topic.mesh.contains(&peer.number) {
+                        out.push(peer.id);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The numbers and scores of the peers that follow a topic and have at least a score.
+    fn followers(&self, topic: usize, least: f64, now: u64) -> Vec<(u64, f64)> {
+        let mut out = Vec::new();
+        let mut place = 0usize;
+        for peer in &self.peers {
+            if peer.left.is_none() && peer.follows(topic) {
+                let score = self.score_at(place, now);
+                if score >= least {
+                    out.push((peer.number, score));
+                }
+            }
+            place = place.saturating_add(1);
+        }
+        out
+    }
+
+    // Peers.
+
+    /// Adds a peer with which there is a stream for RPCs, and tells it this side's topics.
+    /// Its old score counts if it is known. `ip` may be empty.
+    pub fn connect(&mut self, id: &PeerId, version: Version, dialed: bool, ip: &[u8], now: u64) {
+        if self.place(id).is_some() {
+            self.disconnect(id, now);
+        }
+        self.connections = self.connections.saturating_add(1);
+        let mut peer = Peer::new(self.connections, id, version, dialed, ip);
+        let peers = std::mem::take(&mut self.peers);
+        for old in peers {
+            if old.id == *id {
+                peer.behaviour = old.behaviour;
+                peer.application = old.application;
+                peer.counters = old.counters;
+            } else {
+                self.peers.push(old);
+            }
+        }
+        for topic in &self.topics {
+            if topic.joined {
+                peer.put_subscription(&topic.name, true);
+            }
+        }
+        self.peers.push(peer);
+    }
+
+    /// Takes a peer out. If its score is bad it is kept for a while.
+    pub fn disconnect(&mut self, id: &PeerId, now: u64) {
+        let Some(place) = self.place(id) else {
+            return;
+        };
+        let Some(number) = self.peers.get(place).map(|peer| peer.number) else {
+            return;
+        };
+        for topic in 0..self.topics.len() {
+            self.leave_mesh(topic, number);
+            if let Some(topic) = self.topics.get_mut(topic) {
+                topic.fanout = without(&topic.fanout, number);
+            }
+        }
+        let is_bad = self.score_at(place, now) < 0.0;
+        if let Some(peer) = self.peers.get_mut(place) {
+            peer.left = Some(now);
+            peer.topics = Vec::new();
+            peer.unwanted = Vec::new();
+            peer.take_rpcs();
+            for counters in peer.counters.iter_mut() {
+                counters.first = 0.0;
+            }
+        }
+        if !is_bad {
+            self.forget(number);
+        }
+    }
+
+    fn forget(&mut self, number: u64) {
+        let peers = std::mem::take(&mut self.peers);
+        for peer in peers {
+            if peer.number != number {
+                self.peers.push(peer);
+            }
+        }
+    }
+
+    /// Sets what the application thinks of a peer, which is added to its score.
+    pub fn rate(&mut self, id: &PeerId, score: f64) {
+        if let Some(place) = self.place(id) {
+            if let Some(peer) = self.peers.get_mut(place) {
+                peer.application = score;
+            }
+        }
+    }
+
+    fn punish(&mut self, number: u64, points: f64) {
+        if let Some(peer) = self.numbered(number) {
+            peer.behaviour += points;
+        }
+    }
+
+    // Meshes.
+
+    fn is_in_mesh(&self, topic: usize, number: u64) -> bool {
+        match self.topics.get(topic) {
+            Some(topic) => topic.mesh.contains(&number),
+            None => false,
+        }
+    }
+
+    /// Whether a peer has to stay out of a mesh, and until when.
+    fn backoff(&self, topic: usize, id: &PeerId, now: u64) -> Option<u64> {
+        let topic = self.topics.get(topic)?;
+        for (peer, until) in &topic.backoff {
+            if peer == id && *until > now {
+                return Some(*until);
+            }
+        }
+        None
+    }
+
+    fn set_backoff(&mut self, topic: usize, id: &PeerId, until: u64) {
+        let Some(topic) = self.topics.get_mut(topic) else {
+            return;
+        };
+        for (peer, old) in topic.backoff.iter_mut() {
+            if peer == id {
+                // It never gets shorter.
+                *old = until.max(*old);
+                return;
+            }
+        }
+        topic.backoff.push((*id, until));
+    }
+
+    fn join_mesh(&mut self, place: usize, number: u64, now: u64) {
+        if let Some(topic) = self.topics.get_mut(place) {
+            topic.mesh.push(number);
+        }
+        if let Some(peer) = self.numbered(number) {
+            peer.counters(place).join(now);
+        }
+    }
+
+    fn leave_mesh(&mut self, place: usize, number: u64) {
+        let Some(topic) = self.topics.get_mut(place) else {
+            return;
+        };
+        if !topic.mesh.contains(&number) {
+            return;
+        }
+        topic.mesh = without(&topic.mesh, number);
+        let config = topic.config;
+        if let Some(peer) = self.numbered(number) {
+            peer.counters(place).leave(&config);
+        }
+    }
+
+    /// Takes a peer into a mesh, and tells it.
+    fn graft(&mut self, place: usize, number: u64, now: u64) {
+        let Some(topic) = self.topics.get(place) else {
+            return;
+        };
+        let name = topic.name.clone();
+        self.join_mesh(place, number, now);
+        if let Some(peer) = self.numbered(number) {
+            peer.put_graft(&name);
+        }
+    }
+
+    /// Takes a peer out of a mesh if it is there, and tells it to stay away for a time.
+    fn prune(&mut self, place: usize, number: u64, backoff: u64, now: u64) {
+        self.leave_mesh(place, number);
+        let Some(topic) = self.topics.get(place) else {
+            return;
+        };
+        let name = topic.name.clone();
+        let mut id = None;
+        if let Some(peer) = self.numbered(number) {
+            peer.put_prune(&name, backoff);
+            id = Some(peer.id);
+        }
+        if let Some(id) = id {
+            self.set_backoff(place, &id, now.saturating_add(backoff));
+        }
+    }
+
+    /// Peers that could come into a mesh, with their scores.
+    fn candidates(&self, topic: usize, now: u64) -> Vec<(u64, f64)> {
+        let mut out = Vec::new();
+        for (number, score) in self.followers(topic, 0.0, now) {
+            if self.is_in_mesh(topic, number) {
+                continue;
+            }
+            let mut waits = false;
+            for peer in &self.peers {
+                if peer.number == number {
+                    waits = self.backoff(topic, &peer.id, now).is_some();
+                }
+            }
+            if !waits {
+                out.push((number, score));
+            }
+        }
+        out
+    }
+
+    fn numbers(list: &[(u64, f64)]) -> Vec<u64> {
+        let mut out = Vec::new();
+        for (number, _) in list {
+            out.push(*number);
+        }
+        out
+    }
+
+    // Topics.
+
+    /// Subscribes to a topic. If this side is subscribed already, only the numbers for the
+    /// score change.
+    pub fn subscribe(&mut self, name: &[u8], config: TopicConfig, now: u64) -> bool {
+        let Some(place) = self.topic_or_new(name) else {
+            return false;
+        };
+        let mut chosen = Vec::new();
+        if let Some(topic) = self.topics.get_mut(place) {
+            topic.config = config;
+            if topic.joined {
+                return true;
+            }
+            topic.joined = true;
+            chosen = std::mem::take(&mut topic.fanout);
+        }
+        for peer in self.peers.iter_mut() {
+            if peer.left.is_none() {
+                peer.put_subscription(name, true);
+            }
+        }
+        // Those to which this side has published come first.
+        let candidates = Gossipsub::numbers(&self.candidates(place, now));
+        let mut others = Vec::new();
+        let mut count = 0usize;
+        for number in candidates {
+            if chosen.contains(&number) && count < self.config.degree {
+                self.graft(place, number, now);
+                count = count.saturating_add(1);
+            } else {
+                others.push(number);
+            }
+        }
+        let missing = self.config.degree.saturating_sub(count);
+        for number in self.random.choose(others, missing) {
+            self.graft(place, number, now);
+        }
+        true
+    }
+
+    pub fn unsubscribe(&mut self, name: &[u8], now: u64) {
+        let Some(place) = self.topic(name) else {
+            return;
+        };
+        let mut mesh = Vec::new();
+        if let Some(topic) = self.topics.get_mut(place) {
+            if !topic.joined {
+                return;
+            }
+            topic.joined = false;
+            mesh = topic.mesh.clone();
+        }
+        for peer in self.peers.iter_mut() {
+            if peer.left.is_none() {
+                peer.put_subscription(name, false);
+            }
+        }
+        for number in mesh {
+            self.prune(place, number, self.config.unsubscribe_backoff, now);
+        }
+    }
+
+    // Messages.
+
+    /// Sends a message of this side, unless it was seen before.
+    pub fn publish(&mut self, name: &[u8], data: &[u8], id: &MessageId, now: u64) -> bool {
+        if self.records.has(id) {
+            return false;
+        }
+        let Some(place) = self.topic_or_new(name) else {
+            return false;
+        };
+        self.records.add(Record {
+            id: *id,
+            topic: place,
+            verdict: Some(Verdict::Accept),
+            arrived: now,
+            decided: now,
+            beat: self.beat,
+            data: data.to_vec(),
+            senders: Vec::new(),
+            asked: Vec::new(),
+        });
+        let least = self.config.scores.publish_threshold;
+        let good = Gossipsub::numbers(&self.followers(place, least, now));
+        let joined = match self.topics.get(place) {
+            Some(topic) => topic.joined,
+            None => false,
+        };
+        let mut chosen = Vec::new();
+        if self.config.flood_publish {
+            chosen = good;
+        } else {
+            let mut others = Vec::new();
+            if let Some(topic) = self.topics.get(place) {
+                let known = if joined { &topic.mesh } else { &topic.fanout };
+                for number in good {
+                    if known.contains(&number) {
+                        chosen.push(number);
+                    } else {
+                        others.push(number);
+                    }
+                }
+            }
+            // A small mesh isn't enough for a message that nobody else has.
+            let missing = self.config.degree.saturating_sub(chosen.len());
+            for number in self.random.choose(others, missing) {
+                chosen.push(number);
+            }
+            if !joined {
+                if let Some(topic) = self.topics.get_mut(place) {
+                    topic.fanout = chosen.clone();
+                    topic.published = now;
+                }
+            }
+        }
+        self.send(name, data, id, &chosen);
+        true
+    }
+
+    fn send(&mut self, name: &[u8], data: &[u8], id: &MessageId, to: &[u64]) {
+        let limit = self.config.largest_rpc;
+        for number in to {
+            if let Some(peer) = self.numbered(*number) {
+                if !peer.has_unwanted(id) {
+                    peer.put_message(name, data, limit);
+                }
+            }
+        }
+    }
+
+    /// Says what the user thinks of a message that an event has brought. Each message
+    /// takes one verdict.
+    pub fn report(&mut self, id: &MessageId, verdict: Verdict, now: u64) {
+        let beat = self.beat;
+        let Some(record) = self.records.decide(id, verdict) else {
+            return;
+        };
+        record.decided = now;
+        record.beat = beat;
+        let place = record.topic;
+        let senders = record.senders.clone();
+        let mut data = Vec::new();
+        if verdict == Verdict::Accept {
+            data = record.data.clone();
+        }
+        let Some(topic) = self.topics.get(place) else {
+            return;
+        };
+        let (name, config, mesh) = (topic.name.clone(), topic.config, topic.mesh.clone());
+        let mut is_first = true;
+        for number in &senders {
+            if let Some(peer) = self.numbered(*number) {
+                let counters = peer.counters(place);
+                match verdict {
+                    Verdict::Accept => counters.delivers(&config, is_first),
+                    Verdict::Reject => counters.invalid += 1.0,
+                    Verdict::Ignore => {}
+                }
+            }
+            is_first = false;
+        }
+        if verdict == Verdict::Accept {
+            let mut to = Vec::new();
+            for number in &mesh {
+                if !senders.contains(number) {
+                    to.push(*number);
+                }
+            }
+            self.send(&name, &data, id, &to);
+        }
+    }
+
+    /// Handles a message that was seen before.
+    fn receive_copy(&mut self, id: &MessageId, number: u64, now: u64) {
+        let Some(record) = self.records.get(id) else {
+            return;
+        };
+        if record.senders.contains(&number) {
+            return;
+        }
+        let place = record.topic;
+        let (verdict, decided) = (record.verdict, record.decided);
+        // Once the data is gone, nobody needs to know the senders.
+        if !record.data.is_empty() {
+            record.senders.push(number);
+        }
+        let Some(topic) = self.topics.get(place) else {
+            return;
+        };
+        let config = topic.config;
+        let is_in_time = now.saturating_sub(decided) <= config.delivery_window;
+        if let Some(peer) = self.numbered(number) {
+            match verdict {
+                Some(Verdict::Accept) if is_in_time => {
+                    peer.counters(place).delivers(&config, false);
+                }
+                Some(Verdict::Reject) => peer.counters(place).invalid += 1.0,
+                _ => {}
+            }
+        }
+    }
+
+    fn receive_message<R: Rules>(
+        &mut self,
+        number: u64,
+        from: &PeerId,
+        message: &[u8],
+        rules: &R,
+        now: u64,
+    ) -> Result<(), BadMessage> {
+        let mut data = &message[..0];
+        let mut name = &message[..0];
+        let mut is_signed = false;
+        let mut rest = message;
+        for _ in 0..message.len() {
+            let Some((field, after)) = next_field(rest)? else {
+                break;
+            };
+            rest = after;
+            match field {
+                Field::Bytes(2, bytes) => data = bytes,
+                Field::Bytes(4, bytes) => name = bytes,
+                // The author, a number, a signature or a key, which Ethereum forbids.
+                Field::Bytes(1 | 3 | 5 | 6, _) => is_signed = true,
+                _ => {}
+            }
+        }
+        let Some(place) = self.topic(name) else {
+            return Ok(());
+        };
+        match self.topics.get(place) {
+            Some(topic) if topic.joined => {}
+            _ => return Ok(()),
+        }
+        if is_signed {
+            if let Some(peer) = self.numbered(number) {
+                peer.counters(place).invalid += 1.0;
+            }
+            return Ok(());
+        }
+        let id = rules.message_id(name, data);
+        self.keep_promise(&id);
+        if self.records.has(&id) {
+            self.receive_copy(&id, number, now);
+            return Ok(());
+        }
+        if self.records.pending() >= self.config.most_pending {
+            return Ok(());
+        }
+        self.records.add(Record {
+            id,
+            topic: place,
+            verdict: None,
+            arrived: now,
+            decided: now,
+            beat: self.beat,
+            data: data.to_vec(),
+            senders: vec![number],
+            asked: Vec::new(),
+        });
+        if data.len() >= self.config.idontwant_size {
+            self.refuse_copies(place, &id, number);
+        }
+        self.events.push(Event::Message {
+            id,
+            topic: name.to_vec(),
+            data: data.to_vec(),
+            from: *from,
+        });
+        Ok(())
+    }
+
+    /// Tells the rest of the mesh that a large message has come.
+    fn refuse_copies(&mut self, place: usize, id: &MessageId, from: u64) {
+        let mesh = match self.topics.get(place) {
+            Some(topic) => topic.mesh.clone(),
+            None => return,
+        };
+        let limit = self.config.largest_rpc;
+        for number in mesh {
+            if number != from {
+                if let Some(peer) = self.numbered(number) {
+                    if peer.version == Version::V12 {
+                        peer.put_idontwant(id, limit);
+                    }
+                }
+            }
+        }
+    }
+
+    fn keep_promise(&mut self, id: &MessageId) {
+        if self.promises.is_empty() {
+            return;
+        }
+        let promises = std::mem::take(&mut self.promises);
+        for promise in promises {
+            if promise.1 != *id {
+                self.promises.push(promise);
+            }
+        }
+    }
+
+    // RPCs.
+
+    /// Takes in an RPC, without the length before it. After an error the stream that it
+    /// came on is of no more use.
+    pub fn receive<R: Rules>(
+        &mut self,
+        from: &PeerId,
+        rpc: &[u8],
+        rules: &R,
+        now: u64,
+    ) -> Result<(), BadMessage> {
+        let Some(place) = self.place(from) else {
+            return Ok(());
+        };
+        let score = self.score_at(place, now);
+        let number = match self.peers.get(place) {
+            Some(peer) if score >= self.config.scores.graylist_threshold => peer.number,
+            _ => return Ok(()),
+        };
+        let mut rest = rpc;
+        for _ in 0..rpc.len() {
+            let Some((field, after)) = next_field(rest)? else {
+                break;
+            };
+            rest = after;
+            match field {
+                Field::Bytes(1, bytes) => self.receive_subscription(number, from, bytes, rules)?,
+                Field::Bytes(2, bytes) => {
+                    self.receive_message(number, from, bytes, rules, now)?;
+                }
+                Field::Bytes(3, bytes) => {
+                    self.receive_control(number, from, bytes, score, now)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn receive_subscription<R: Rules>(
+        &mut self,
+        number: u64,
+        from: &PeerId,
+        message: &[u8],
+        rules: &R,
+    ) -> Result<(), BadMessage> {
+        let mut subscribes = false;
+        let mut name = &message[..0];
+        let mut rest = message;
+        for _ in 0..message.len() {
+            let Some((field, after)) = next_field(rest)? else {
+                break;
+            };
+            rest = after;
+            match field {
+                Field::Number(1, value) => subscribes = value != 0,
+                Field::Bytes(2, bytes) => name = bytes,
+                _ => {}
+            }
+        }
+        if !rules.is_topic(name) {
+            return Ok(());
+        }
+        let Some(place) = self.topic_or_new(name) else {
+            return Ok(());
+        };
+        let Some(peer) = self.numbered(number) else {
+            return Ok(());
+        };
+        if peer.follows(place) == subscribes {
+            return Ok(());
+        }
+        if subscribes {
+            peer.topics.push(place);
+            self.events.push(Event::Subscribed(*from, name.to_vec()));
+        } else {
+            let topics = std::mem::take(&mut peer.topics);
+            for topic in topics {
+                if topic != place {
+                    peer.topics.push(topic);
+                }
+            }
+            self.leave_mesh(place, number);
+            if let Some(topic) = self.topics.get_mut(place) {
+                topic.fanout = without(&topic.fanout, number);
+            }
+            self.events.push(Event::Unsubscribed(*from, name.to_vec()));
+        }
+        Ok(())
+    }
+
+    fn receive_control(
+        &mut self,
+        number: u64,
+        from: &PeerId,
+        message: &[u8],
+        score: f64,
+        now: u64,
+    ) -> Result<(), BadMessage> {
+        let gossips = score >= self.config.scores.gossip_threshold;
+        let mut rest = message;
+        for _ in 0..message.len() {
+            let Some((field, after)) = next_field(rest)? else {
+                break;
+            };
+            rest = after;
+            match field {
+                Field::Bytes(1, bytes) if gossips => self.receive_ihave(number, bytes, now)?,
+                Field::Bytes(2, bytes) if gossips => self.receive_iwant(number, bytes)?,
+                Field::Bytes(3, bytes) => self.receive_graft(number, from, bytes, score, now)?,
+                Field::Bytes(4, bytes) => self.receive_prune(number, from, bytes, now)?,
+                Field::Bytes(5, bytes) => {
+                    let beat = self.beat;
+                    let ids = read_ids(bytes, 1, self.config.most_ihave_ids)?;
+                    if let Some(peer) = self.numbered(number) {
+                        for id in &ids {
+                            peer.unwants(beat, id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Asks for the announced messages that weren't seen yet.
+    fn receive_ihave(&mut self, number: u64, message: &[u8], now: u64) -> Result<(), BadMessage> {
+        let (name, _) = read_topic(message)?;
+        let is_joined = match self.topic(name) {
+            Some(place) => match self.topics.get(place) {
+                Some(topic) => topic.joined,
+                None => false,
+            },
+            None => false,
+        };
+        let (most, most_messages) = (self.config.most_ihave_ids, self.config.most_ihave_messages);
+        let mut room = 0;
+        if let Some(peer) = self.numbered(number) {
+            peer.ihaves = peer.ihaves.saturating_add(1);
+            if peer.ihaves <= most_messages {
+                room = most.saturating_sub(peer.asked);
+            }
+        }
+        if !is_joined || room == 0 {
+            return Ok(());
+        }
+        let mut wanted: Vec<MessageId> = Vec::new();
+        for id in read_ids(message, 2, most)? {
+            if !self.records.has(&id) {
+                wanted.push(id);
+            }
+        }
+        let wanted = self.random.choose(wanted, room);
+        let Some(first) = wanted.first() else {
+            return Ok(());
+        };
+        // One of them, by chance, shows whether the peer sends what it announces.
+        if self.promises.len() < MOST_PROMISES {
+            let until = now.saturating_add(self.config.iwant_followup);
+            self.promises.push((number, *first, until));
+        }
+        let limit = self.config.largest_rpc;
+        if let Some(peer) = self.numbered(number) {
+            peer.asked = peer.asked.saturating_add(wanted.len());
+            peer.put_iwant(&wanted, limit);
+        }
+        Ok(())
+    }
+
+    /// Sends the messages that a peer asks for, each a few times at most.
+    fn receive_iwant(&mut self, number: u64, message: &[u8]) -> Result<(), BadMessage> {
+        for id in read_ids(message, 1, self.config.most_ihave_ids)? {
+            let Some(record) = self.records.get(&id) else {
+                continue;
+            };
+            if record.verdict != Some(Verdict::Accept) || record.data.is_empty() {
+                continue;
+            }
+            let mut count = 0;
+            for (peer, times) in record.asked.iter_mut() {
+                if *peer == number {
+                    *times = times.saturating_add(1);
+                    count = *times;
+                }
+            }
+            if count == 0 {
+                record.asked.push((number, 1));
+            }
+            if count > self.config.retransmissions {
+                continue;
+            }
+            let (place, data) = (record.topic, record.data.clone());
+            if let Some(topic) = self.topics.get(place) {
+                let name = topic.name.clone();
+                self.send(&name, &data, &id, &[number]);
+            }
+        }
+        Ok(())
+    }
+
+    fn receive_graft(
+        &mut self,
+        number: u64,
+        from: &PeerId,
+        message: &[u8],
+        score: f64,
+        now: u64,
+    ) -> Result<(), BadMessage> {
+        let (name, _) = read_topic(message)?;
+        // An answer for topics that this side doesn't follow would only help to flood it.
+        let Some(place) = self.topic(name) else {
+            return Ok(());
+        };
+        let size = match self.topics.get(place) {
+            Some(topic) if topic.joined => topic.mesh.len(),
+            _ => return Ok(()),
+        };
+        if self.is_in_mesh(place, number) {
+            return Ok(());
+        }
+        let backoff = self.config.prune_backoff;
+        if let Some(until) = self.backoff(place, from, now) {
+            self.punish(number, 1.0);
+            // It was told to stay away only a moment ago.
+            let since = now.saturating_add(backoff).saturating_sub(until);
+            if since < self.config.graft_flood {
+                self.punish(number, 1.0);
+            }
+            self.prune(place, number, backoff, now);
+            return Ok(());
+        }
+        let dialed = match self.numbered(number) {
+            Some(peer) => peer.dialed,
+            None => false,
+        };
+        if score < 0.0 || (size >= self.config.degree_high && !dialed) {
+            self.prune(place, number, backoff, now);
+            return Ok(());
+        }
+        self.join_mesh(place, number, now);
+        Ok(())
+    }
+
+    fn receive_prune(
+        &mut self,
+        number: u64,
+        from: &PeerId,
+        message: &[u8],
+        now: u64,
+    ) -> Result<(), BadMessage> {
+        let (name, seconds) = read_topic(message)?;
+        let Some(place) = self.topic(name) else {
+            return Ok(());
+        };
+        // Without this, a peer could fill the list with topics that nobody has.
+        if !self.is_in_mesh(place, number) {
+            return Ok(());
+        }
+        self.leave_mesh(place, number);
+        let backoff = match seconds {
+            Some(seconds) => seconds.saturating_mul(1000).min(LONGEST_BACKOFF),
+            None => self.config.prune_backoff,
+        };
+        self.set_backoff(place, from, now.saturating_add(backoff));
+        Ok(())
+    }
+
+    // Heartbeats.
+
+    /// Keeps the meshes in shape and spreads gossip. Call it every 700 ms on Ethereum.
+    pub fn heartbeat(&mut self, now: u64) {
+        self.beat = self.beat.saturating_add(1);
+        self.break_promises(now);
+        let interval = self.config.scores.decay_interval;
+        if now.saturating_sub(self.decayed) >= interval {
+            self.decayed = now;
+            self.decay(now);
+        }
+        for topic in 0..self.topics.len() {
+            let (joined, sends) = match self.topics.get_mut(topic) {
+                Some(topic) => {
+                    if now.saturating_sub(topic.published) > self.config.fanout_ttl {
+                        topic.fanout = Vec::new();
+                    }
+                    let backoff = std::mem::take(&mut topic.backoff);
+                    for (peer, until) in backoff {
+                        if until > now {
+                            topic.backoff.push((peer, until));
+                        }
+                    }
+                    (topic.joined, !topic.fanout.is_empty())
+                }
+                None => (false, false),
+            };
+            if joined {
+                self.tend_mesh(topic, now);
+            }
+            if joined || sends {
+                self.gossip(topic, now);
+            }
+        }
+        let from = self.beat.saturating_add(1);
+        let from = from.saturating_sub(self.config.history_length);
+        let expired = now.saturating_sub(self.config.seen_ttl);
+        self.records.clean(from, expired);
+        let history = self.beat.saturating_sub(self.config.history_length);
+        for peer in self.peers.iter_mut() {
+            peer.ihaves = 0;
+            peer.asked = 0;
+            let unwanted = std::mem::take(&mut peer.unwanted);
+            for (beat, id) in unwanted {
+                if beat >= history {
+                    peer.unwanted.push((beat, id));
+                }
+            }
+        }
+    }
+
+    /// Punishes the peers that haven't sent what they announced.
+    fn break_promises(&mut self, now: u64) {
+        let promises = std::mem::take(&mut self.promises);
+        for (number, id, until) in promises {
+            if until > now {
+                self.promises.push((number, id, until));
+            } else {
+                self.punish(number, 1.0);
+            }
+        }
+    }
+
+    fn decay(&mut self, now: u64) {
+        let scores = self.config.scores;
+        let peers = std::mem::take(&mut self.peers);
+        for mut peer in peers {
+            if let Some(left) = peer.left {
+                if now.saturating_sub(left) > scores.retain {
+                    continue;
+                }
+            }
+            let decay = scores.behaviour_decay;
+            peer.behaviour = shrink(peer.behaviour, decay, scores.decay_to_zero);
+            for counters in peer.counters.iter_mut() {
+                if let Some(topic) = self.topics.get(counters.topic) {
+                    counters.decay(&topic.config, &scores, now);
+                }
+            }
+            self.peers.push(peer);
+        }
+    }
+
+    /// The peers in a mesh with their scores, the best first.
+    fn ranked(&self, topic: usize, now: u64) -> Vec<(u64, f64, bool)> {
+        let mut out: Vec<(u64, f64, bool)> = Vec::new();
+        let mut place = 0usize;
+        for peer in &self.peers {
+            if peer.left.is_none() && self.is_in_mesh(topic, peer.number) {
+                let mut new = (peer.number, self.score_at(place, now), peer.dialed);
+                for old in out.iter_mut() {
+                    if new.1 > old.1 {
+                        std::mem::swap(&mut new, old);
+                    }
+                }
+                out.push(new);
+            }
+            place = place.saturating_add(1);
+        }
+        out
+    }
+
+    /// Brings a mesh back to its size, without peers that have done more harm than good.
+    fn tend_mesh(&mut self, topic: usize, now: u64) {
+        let config = self.config;
+        let backoff = config.prune_backoff;
+        let mut mesh = Vec::new();
+        for (number, score, dialed) in self.ranked(topic, now) {
+            if score < 0.0 {
+                self.prune(topic, number, backoff, now);
+            } else {
+                mesh.push((number, score, dialed));
+            }
+        }
+        let mut size = mesh.len();
+        if size < config.degree_low {
+            let candidates = Gossipsub::numbers(&self.candidates(topic, now));
+            for number in self
+                .random
+                .choose(candidates, config.degree.saturating_sub(size))
+            {
+                self.graft(topic, number, now);
+            }
+        }
+        if size > config.degree_high {
+            size = self.cut_mesh(topic, &mesh, now);
+        }
+        let mut dialed = 0usize;
+        for (number, _, is_dialed) in &mesh {
+            if *is_dialed && self.is_in_mesh(topic, *number) {
+                dialed = dialed.saturating_add(1);
+            }
+        }
+        // Peers that all came by themselves could be one attacker.
+        if size >= config.degree_low && dialed < config.degree_out {
+            let mut candidates = Vec::new();
+            for (number, _) in self.candidates(topic, now) {
+                if let Some(peer) = self.numbered(number) {
+                    if peer.dialed {
+                        candidates.push(number);
+                    }
+                }
+            }
+            let missing = config.degree_out.saturating_sub(dialed);
+            for number in self.random.choose(candidates, missing) {
+                self.graft(topic, number, now);
+            }
+        }
+        let is_time = self.beat.checked_rem(config.opportunistic_ticks) == Some(0);
+        if let Some((_, median, _)) = mesh.get(mesh.len() / 2) {
+            if is_time && *median < config.scores.opportunistic_graft_threshold {
+                let mut better = Vec::new();
+                for (number, score) in self.candidates(topic, now) {
+                    if score > *median {
+                        better.push(number);
+                    }
+                }
+                for number in self.random.choose(better, config.opportunistic_peers) {
+                    self.graft(topic, number, now);
+                }
+            }
+        }
+    }
+
+    /// Cuts a mesh that is too large: the best stay, then by chance, but enough of those
+    /// that this side has dialed. It gives the new size.
+    fn cut_mesh(&mut self, topic: usize, ranked: &[(u64, f64, bool)], now: u64) -> usize {
+        let config = self.config;
+        let mut kept = Vec::new();
+        let mut others = Vec::new();
+        let mut dialed = 0usize;
+        for (number, _, is_dialed) in ranked {
+            if kept.len() < config.degree_score {
+                kept.push(*number);
+                if *is_dialed {
+                    dialed = dialed.saturating_add(1);
+                }
+            } else {
+                others.push((*number, *is_dialed));
+            }
+        }
+        let count = others.len();
+        let others = self.random.choose(others, count);
+        // First those dialed that are missing, then whoever comes.
+        let mut rest = Vec::new();
+        for (number, is_dialed) in others {
+            if is_dialed && dialed < config.degree_out {
+                dialed = dialed.saturating_add(1);
+                kept.push(number);
+            } else {
+                rest.push(number);
+            }
+        }
+        for number in rest {
+            if kept.len() < config.degree {
+                kept.push(number);
+            } else {
+                self.prune(topic, number, config.prune_backoff, now);
+            }
+        }
+        kept.len()
+    }
+
+    /// Announces the last messages to some peers that aren't in the mesh.
+    fn gossip(&mut self, topic: usize, now: u64) {
+        let config = self.config;
+        let from = self.beat.saturating_sub(config.history_gossip);
+        let ids = self.records.recent(topic, from);
+        if ids.is_empty() {
+            return;
+        }
+        let (name, fanout) = match self.topics.get(topic) {
+            Some(topic) => (topic.name.clone(), topic.fanout.clone()),
+            None => return,
+        };
+        let mut others = Vec::new();
+        for (number, _) in self.followers(topic, config.scores.gossip_threshold, now) {
+            if !self.is_in_mesh(topic, number) && !fanout.contains(&number) {
+                others.push(number);
+            }
+        }
+        let share = (others.len() as f64 * config.gossip_factor) as usize;
+        let count = config.degree_lazy.max(share);
+        for number in self.random.choose(others, count) {
+            // If there are too many, each peer hears of others.
+            let some = self.random.choose(ids.clone(), config.most_ihave_ids);
+            if let Some(peer) = self.numbered(number) {
+                peer.put_ihave(&name, &some, config.largest_rpc);
+            }
+        }
+    }
+}

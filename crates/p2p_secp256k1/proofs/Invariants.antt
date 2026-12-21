@@ -1,0 +1,169 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.p2p_secp256k1.crate.given use
+    base-add_small-given, base-impl-Arithmetic-for-Base-add-given, base-impl-Arithmetic-for-Base-mul-given,
+    base-impl-Arithmetic-for-Base-sub-given, base-impl-Base-raise-given, base-impl-Base-read-given,
+    base-impl-Base-write-given, field-from_be_bytes-given, field-impl-Arithmetic-for-Field-mul-given,
+    field-impl-Field-exponent-given, field-impl-Field-new-given, field-impl-Field-pow-given,
+    field-impl-Field-write-given, field-is_at_least-given, field-raw_add-given, field-raw_sub-given,
+    secp256k1-add_multiples-given, secp256k1-digits-given, secp256k1-multiples-given, secp256k1-others-given,
+    secp256k1-share-given, secp256k1-split-given
+from RattleGenerated.Prelude use ⊤, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌^◌
+
+abbrev pub base-add_small {𝓁} : base-add_small-given {𝓁, _}
+base-add_small = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 4 - now.i;
+}
+
+abbrev pub base-impl-Base-read {𝓁} : base-impl-Base-read-given {𝓁, _}
+base-impl-Base-read = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 32 - now.i;
+}
+
+abbrev pub base-impl-Base-write {𝓁} : base-impl-Base-write-given {𝓁, _}
+base-impl-Base-write = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 32 - now.i;
+}
+
+abbrev pub base-impl-Base-raise {𝓁} : base-impl-Base-raise-given {𝓁, _}
+base-impl-Base-raise = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. now.count - now.i;
+}
+
+abbrev pub base-impl-Arithmetic-for-Base-add {𝓁} : base-impl-Arithmetic-for-Base-add-given {𝓁, _}
+base-impl-Arithmetic-for-Base-add = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 4 - now.i;
+}
+
+abbrev pub base-impl-Arithmetic-for-Base-sub {𝓁} : base-impl-Arithmetic-for-Base-sub-given {𝓁, _}
+base-impl-Arithmetic-for-Base-sub = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 4 - now.i;
+  loop-i-2 = λ now. ⊤;
+  loop-i-2-measure = λ now. 4 - now.i;
+}
+
+abbrev pub base-impl-Arithmetic-for-Base-mul {𝓁} : base-impl-Arithmetic-for-Base-mul-given {𝓁, _}
+base-impl-Arithmetic-for-Base-mul = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 4 - now.i;
+  loop-j = λ now. now.i < 4;
+  loop-j-measure = λ now. 4 - now.j;
+  loop-i-2 = λ now. ⊤;
+  loop-i-2-measure = λ now. 4 - now.i;
+  loop-i-3 = λ now. now.rest < 2 ^ 100;
+  loop-i-3-measure = λ now. 4 - now.i;
+}
+
+abbrev pub field-is_at_least {𝓁} : field-is_at_least-given {𝓁, _}
+field-is_at_least = record {
+  loop-i = λ now. now.i ≤ 6;
+  loop-i-measure = λ now. now.i;
+}
+
+abbrev pub field-raw_add {𝓁} : field-raw_add-given {𝓁, _}
+field-raw_add = record {
+  loop-i = λ now. now.carry ≤ 1;
+  loop-i-measure = λ now. 6 - now.i;
+}
+
+abbrev pub field-raw_sub {𝓁} : field-raw_sub-given {𝓁, _}
+field-raw_sub = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 6 - now.i;
+}
+
+abbrev pub field-impl-Field-new {𝓁} : field-impl-Field-new-given {𝓁, _}
+field-impl-Field-new = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 6 - now.i;
+  loop-i-2 = λ now. ⊤;
+  loop-i-2-measure = λ now. 512 - now.i;
+}
+
+abbrev pub field-impl-Field-write {𝓁} : field-impl-Field-write-given {𝓁, _}
+field-impl-Field-write = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. now.count - now.i;
+}
+
+abbrev pub field-impl-Field-pow {𝓁} : field-impl-Field-pow-given {𝓁, _}
+field-impl-Field-pow = record {
+  loop-i = λ now. now.i ≤ 256;
+  loop-i-measure = λ now. now.i;
+}
+
+abbrev pub field-impl-Field-exponent {𝓁} : field-impl-Field-exponent-given {𝓁, _}
+field-impl-Field-exponent = record {
+  loop-step = λ now. ⊤;
+  loop-step-measure = λ now. now.shift - now.step;
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 6 - now.i;
+}
+
+abbrev pub field-impl-Arithmetic-for-Field-mul {𝓁} : field-impl-Arithmetic-for-Field-mul-given {𝓁, _}
+field-impl-Arithmetic-for-Field-mul = record {
+  loop-i = λ now. now.n ≡ 4;
+  loop-i-measure = λ now. now.n - now.i;
+  loop-j = λ now. (now.n ≡ 4) × (now.i < 4);
+  loop-j-measure = λ now. now.n - now.j;
+  loop-j-2 = λ now. (1 ≤ now.j) × (now.n ≡ 4);
+  loop-j-2-measure = λ now. now.n - now.j;
+  loop-i-2 = λ now. now.n ≡ 4;
+  loop-i-2-measure = λ now. 5 - now.i;
+}
+
+abbrev pub field-from_be_bytes {𝓁} : field-from_be_bytes-given {𝓁, _}
+field-from_be_bytes = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 48 - now.i;
+}
+
+abbrev pub secp256k1-share {𝓁} : secp256k1-share-given {𝓁, _}
+secp256k1-share = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 4 - now.i;
+  loop-j = λ now. now.i < 4;
+  loop-j-measure = λ now. 4 - now.j;
+}
+
+abbrev pub secp256k1-digits {𝓁} : secp256k1-digits-given {𝓁, _}
+secp256k1-digits = record {
+  loop-at = λ now. ⊤;
+  loop-at-measure = λ now. 260 - now.at;
+  carry = λ now. ⊤;
+  carry-measure = λ now. 5 - now.i;
+  shift = λ now. ⊤;
+  shift-measure = λ now. 5 - now.i;
+}
+
+abbrev pub secp256k1-split {𝓁} : secp256k1-split-given {𝓁, _}
+secp256k1-split = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 2 - now.i;
+}
+
+abbrev pub secp256k1-multiples {𝓁} : secp256k1-multiples-given {𝓁, _}
+secp256k1-multiples = record {
+  loop-i = λ now. 1 ≤ now.i;
+  loop-i-measure = λ now. 8 - now.i;
+}
+
+abbrev pub secp256k1-others {𝓁} : secp256k1-others-given {𝓁, _}
+secp256k1-others = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 8 - now.i;
+}
+
+abbrev pub secp256k1-add_multiples {𝓁} : secp256k1-add_multiples-given {𝓁, _}
+secp256k1-add_multiples = record {
+  loop-at = λ now. now.at ≤ 260;
+  loop-at-measure = λ now. now.at;
+  loop-number = λ now. ⊤;
+}

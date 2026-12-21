@@ -1,0 +1,45 @@
+-- Copyright 2026 The openssl-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Poly1305, as RFC 8439 defines it in section 2.5. A key and a message are lists of bytes, and the arithmetic is that
+-- on natural numbers of any size.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from native.List use drop, length, take
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub P : ℕ
+P = 2 ^ 130 - 5
+
+-- The key is r and then s, with 16 bytes each, the least significant byte first. Some bits of r are cleared.
+
+abbrev pub clamp : ℕ → ℕ
+clamp r = bit_and r 0x0ffffffc0ffffffc0ffffffc0fffffff
+
+abbrev pub key_r : List ℕ → ℕ
+key_r key = clamp (of_little_endian (take 16 key))
+
+abbrev pub key_s : List ℕ → ℕ
+key_s key = of_little_endian (take 16 (drop 16 key))
+
+-- A block is 16 bytes, or fewer at the end. With one more byte 0x01 after it, it is a number, read the same way.
+
+abbrev pub number : List ℕ → ℕ
+number block = of_little_endian (block ++ [ 1 ])
+
+-- For each block n of the message: a = (a + n) * r, modulo P. This goes on from `a` with the next `count` blocks.
+
+abbrev pub accumulate : (r a count : ℕ) (message : List ℕ) → ℕ
+accumulate r a zero message = a
+accumulate r a (suc count) message =
+  accumulate r ((a + number (take 16 message)) * r % P) count (drop 16 message)
+
+abbrev pub blocks : List ℕ → ℕ
+blocks message = (length message + 15) / 16
+
+-- The accumulator starts with 0. At the end s is added, and the tag is the lowest 16 bytes of the sum.
+
+abbrev pub poly1305_mac : (key message : List ℕ) → List ℕ
+poly1305_mac key message =
+  little_endian 16 (accumulate (key_r key) 0 (blocks message) message + key_s key)

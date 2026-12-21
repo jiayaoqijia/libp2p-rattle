@@ -1,0 +1,23 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.p2p_wire.crate.given use
+    protobuf-read_loose-given, varint-put_varint-given, varint-read_varint-given
+from RattleGenerated.Prelude use length, ⊤, ◌≤◌
+
+abbrev pub varint-read_varint {𝓁} : varint-read_varint-given {𝓁, _}
+varint-read_varint = record {
+  loop-byte = λ now. now.size ≤ 9;
+}
+
+abbrev pub varint-put_varint {𝓁} : varint-put_varint-given {𝓁, _}
+varint-put_varint = record {
+  loop-left = λ now. ⊤;
+  loop-left-measure = λ now. now.left;
+}
+
+abbrev pub protobuf-read_loose {𝓁} : protobuf-read_loose-given {𝓁, _}
+protobuf-read_loose = record {
+  loop-rest = λ now. now.shift ≤ 70;
+  loop-rest-measure = λ now. length now.rest;
+}

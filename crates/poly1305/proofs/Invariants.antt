@@ -1,0 +1,22 @@
+-- Copyright 2026 The openssl-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌%◌, ◌/◌, ◌≤◌
+from Rattle.poly1305.crate.given use poly1305_blocks-given
+from Rattle.poly1305.specs.Internal use three, two
+from Rattle.poly1305.specs.Rfc use P, accumulate
+from native.List use length
+from std.Path use ◌≡◌
+
+-- What is left to do gives the result from here on.
+abbrev pub poly1305_blocks {𝓁} : poly1305_blocks-given {𝓁, _}
+poly1305_blocks = record {
+  blocks = λ now.
+    (now.sum.2 ≤ 4)
+    × (accumulate (two now.args.r) (three now.sum % P) (length now.rest.now / 16) now.rest.now
+      ≡ accumulate (two now.args.r) (three now.args.h % P) (length now.args.inp.now / 16) now.args.inp.now);
+  blocks-measure = λ now. length now.rest;
+}

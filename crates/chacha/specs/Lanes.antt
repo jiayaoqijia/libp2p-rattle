@@ -1,0 +1,66 @@
+-- Copyright 2026 The chacha20-rattle and openssl-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What the code works with: a text that is xored piece by piece, and vectors with words of several states.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌*◌, ◌+◌
+from Rattle.chacha.specs.Rfc use Sixteen, Words
+from Rattle.core.specs.Numbers.Bits use little_endian
+from native.List use get_or
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- Xors the bytes of `text` with those of `key`, as far as `key` goes.
+unfoldable pub xor_front : (key text : List ℕ) → List ℕ
+xor_front [] text = text
+xor_front (_ ∷ _) [] = []
+xor_front (k ∷ key) (x ∷ text) = bit_xor x k ∷ xor_front key text
+
+-- The same from `at` on
+unfoldable pub xor_at : (at : ℕ) (key text : List ℕ) → List ℕ
+xor_at zero key text = xor_front key text
+xor_at (suc _) _ [] = []
+xor_at (suc at) key (x ∷ text) = x ∷ xor_at at key text
+
+-- The same with the first `count` of some blocks, one after the other
+unfoldable pub xor_blocks : (block_at : ℕ → List ℕ) (at count : ℕ) (text : List ℕ) → List ℕ
+xor_blocks _ _ zero text = text
+xor_blocks block_at at (suc n) text = xor_at (at + 64 * n) (block_at n) (xor_blocks block_at at n text)
+
+abbrev pub lane_of : (vector : List ℕ) (k : ℕ) → ℕ
+lane_of vector k = get_or vector k 0
+
+-- That lane of 8 vectors
+abbrev pub column : (a b c d e f g h : List ℕ) (k : ℕ) → List ℕ
+column a b c d e f g h k =
+    lane_of a k ∷ lane_of b k ∷ lane_of c k ∷ lane_of d k ∷ lane_of e k ∷ lane_of f k ∷ lane_of g k ∷ lane_of h k ∷ []
+
+-- The bytes of words in a row
+abbrev pub row_bytes : List ℕ → List ℕ
+row_bytes [] = []
+row_bytes (x ∷ rest) = little_endian 4 x ++ row_bytes rest
+
+-- Two states, with a row of each in every vector
+pub record Rows : Type 0 where
+  pub a : List ℕ
+  pub b : List ℕ
+  pub c : List ℕ
+  pub d : List ℕ
+
+-- The first of them is half 0, and the second half 1.
+abbrev pub half : Rows → (h : ℕ) → Words
+half s h = record {
+  w0 = lane_of s.a (4 * h); w1 = lane_of s.a (4 * h + 1); w2 = lane_of s.a (4 * h + 2); w3 = lane_of s.a (4 * h + 3);
+  w4 = lane_of s.b (4 * h); w5 = lane_of s.b (4 * h + 1); w6 = lane_of s.b (4 * h + 2); w7 = lane_of s.b (4 * h + 3);
+  w8 = lane_of s.c (4 * h); w9 = lane_of s.c (4 * h + 1); w10 = lane_of s.c (4 * h + 2); w11 = lane_of s.c (4 * h + 3);
+  w12 = lane_of s.d (4 * h); w13 = lane_of s.d (4 * h + 1); w14 = lane_of s.d (4 * h + 2);
+  w15 = lane_of s.d (4 * h + 3);
+}
+
+-- The code keeps 8 states side by side, so that each of the 16 is a vector. This is the state in one lane.
+abbrev pub state_in : {A : Type 0} (lane : A → ℕ → ℕ) → Sixteen A → (k : ℕ) → Words
+state_in lane s k = record {
+  w0 = lane s.w0 k; w1 = lane s.w1 k; w2 = lane s.w2 k; w3 = lane s.w3 k;
+  w4 = lane s.w4 k; w5 = lane s.w5 k; w6 = lane s.w6 k; w7 = lane s.w7 k;
+  w8 = lane s.w8 k; w9 = lane s.w9 k; w10 = lane s.w10 k; w11 = lane s.w11 k;
+  w12 = lane s.w12 k; w13 = lane s.w13 k; w14 = lane s.w14 k; w15 = lane s.w15 k;
+}

@@ -1,0 +1,509 @@
+-- Copyright 2026 The chacha20-rattle and openssl-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The answers to the goals that the default tactic leaves.
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Examples
+pub mod Lanes
+pub mod Pieces
+pub mod Shuffles
+pub mod Steps
+
+from Prim.Native.Nat use bit_xor, suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌%◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.chacha.crate.needs use
+    eight-add_words-returns-goal,
+    eight-columns-returns-goal,
+    eight-counted-returns-goal,
+    eight-double_round-returns-goal,
+    eight-double_rounds-loop-i-preserved-goal,
+    eight-double_rounds-returns-goal,
+    eight-eight_blocks-returns-goal,
+    eight-xor_blocks-loop-k-init-goal,
+    eight-xor_blocks-loop-k-preserved-goal,
+    state-start-returns-goal,
+    two-double_round-returns-goal,
+    two-double_rounds-loop-i-preserved-goal,
+    two-double_rounds-returns-goal,
+    two-paired-returns-clause-first-goal,
+    two-paired-returns-clause-second-goal,
+    two-two_blocks-returns-clause-first-goal,
+    two-two_blocks-returns-clause-second-goal,
+    vector-plus-returns-goal,
+    vector-quarter_round-returns-goal,
+    vector-xor_turn12-returns-goal,
+    vector-xor_turn16-returns-goal,
+    vector-xor_turn7-returns-goal,
+    vector-xor_turn8-returns-goal,
+    xor-ChaCha20_ctr32-many-init-goal,
+    xor-ChaCha20_ctr32-many-preserved-goal,
+    xor-ChaCha20_ctr32-returns-goal,
+    xor-bytes_of-returns-goal,
+    xor-xor_block-returns-goal,
+    xor-xor_bytes-loop-i-init-goal,
+    xor-xor_bytes-loop-i-preserved-goal,
+    xor-xor_row-returns-goal
+from Rattle.chacha.crate.proofs.Lanes use
+    counted_at, lane_of_zip, shl, shr, splatted, turn_12, turn_16, turn_7, turn_8, xor_turn_by
+from Rattle.chacha.crate.proofs.Pieces use
+    IsLast, at_the_end, bytes_in_rows, got, in_two, into_zeros, last_text, next_blocks, nothing_yet, one_before,
+    one_more, put_back_at, so_far
+from Rattle.chacha.crate.proofs.Shuffles use
+    both, by_1, by_2, by_3, first_half, from_fours, from_twos, is_by_1, is_by_2, is_by_3,
+    second_half, spell, spelled, sums_by, swizzled, turned
+from Rattle.chacha.crate.proofs.Steps use double_by, quarter_by
+from Rattle.chacha.specs.Rfc use
+    Words, add, add_words, block, block_words, double_round, double_rounds, quarter_round,
+    serialize, start, word
+from Rattle.chacha.specs.Lanes use Rows, half, lane_of, row_bytes, state_in, xor_at, xor_blocks
+from Rattle.core.specs.Lemmas.Auto use auto
+from RattleLanguage.Target use address_space
+from native.List use drop, get_elem?, get_or, length, set, take
+from std.List use List, [], zip_with, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some-injective
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (auto)
+
+-- ---- Words side by side
+
+pub vector-plus-returns {𝓁} : vector-plus-returns-goal {𝓁}
+vector-plus-returns known k =
+    ap (λ it. get_or it k 0) known.add.ensures.value
+    ∙ lane_of_zip add refl known.args.a known.args.b k (known.ranges.a-length ∙ sym known.ranges.b-length)
+
+pub vector-xor_turn16-returns {𝓁} : vector-xor_turn16-returns-goal {𝓁}
+vector-xor_turn16-returns known =
+    xor_turn_by 16 16 refl refl turn_16 known.args.a known.args.b known.bitxor-x.result known.shl.result
+      known.shr.result known.bitor.result known.ranges.a-length known.ranges.b-length known.bitxor-x.ensures.value
+      (known.shl.ensures.value ∙ ap (zip_with shl known.bitxor-x.result) known.splat.ensures.value)
+      (known.shr.ensures.value ∙ ap (zip_with shr known.bitxor-x.result) known.splat-2.ensures.value)
+      known.bitor.ensures.value known.bitxor-x.range-length known.shl.range-length known.shr.range-length
+      known.bitxor-x.range-lanes
+
+pub vector-xor_turn12-returns {𝓁} : vector-xor_turn12-returns-goal {𝓁}
+vector-xor_turn12-returns known =
+    xor_turn_by 12 20 refl refl turn_12 known.args.a known.args.b known.bitxor-x.result known.shl.result
+      known.shr.result known.bitor.result known.ranges.a-length known.ranges.b-length known.bitxor-x.ensures.value
+      (known.shl.ensures.value ∙ ap (zip_with shl known.bitxor-x.result) known.splat.ensures.value)
+      (known.shr.ensures.value ∙ ap (zip_with shr known.bitxor-x.result) known.splat-2.ensures.value)
+      known.bitor.ensures.value known.bitxor-x.range-length known.shl.range-length known.shr.range-length
+      known.bitxor-x.range-lanes
+
+pub vector-xor_turn8-returns {𝓁} : vector-xor_turn8-returns-goal {𝓁}
+vector-xor_turn8-returns known =
+    xor_turn_by 8 24 refl refl turn_8 known.args.a known.args.b known.bitxor-x.result known.shl.result known.shr.result
+      known.bitor.result known.ranges.a-length known.ranges.b-length known.bitxor-x.ensures.value
+      (known.shl.ensures.value ∙ ap (zip_with shl known.bitxor-x.result) known.splat.ensures.value)
+      (known.shr.ensures.value ∙ ap (zip_with shr known.bitxor-x.result) known.splat-2.ensures.value)
+      known.bitor.ensures.value known.bitxor-x.range-length known.shl.range-length known.shr.range-length
+      known.bitxor-x.range-lanes
+
+pub vector-xor_turn7-returns {𝓁} : vector-xor_turn7-returns-goal {𝓁}
+vector-xor_turn7-returns known =
+    xor_turn_by 7 25 refl refl turn_7 known.args.a known.args.b known.bitxor-x.result known.shl.result known.shr.result
+      known.bitor.result known.ranges.a-length known.ranges.b-length known.bitxor-x.ensures.value
+      (known.shl.ensures.value ∙ ap (zip_with shl known.bitxor-x.result) known.splat.ensures.value)
+      (known.shr.ensures.value ∙ ap (zip_with shr known.bitxor-x.result) known.splat-2.ensures.value)
+      known.bitor.ensures.value known.bitxor-x.range-length known.shl.range-length known.shr.range-length
+      known.bitxor-x.range-lanes
+
+pub vector-quarter_round-returns {𝓁} : vector-quarter_round-returns-goal {𝓁}
+vector-quarter_round-returns known k =
+    quarter_by _ _ _ _ _ _ _ _ _ _ _ _ (known.plus-a1.ensures.value k) (known.xor_turn16-d1.ensures.value k)
+      (known.plus-c1.ensures.value k) (known.xor_turn12-b1.ensures.value k) (known.plus-a2.ensures.value k)
+      (known.xor_turn8-d2.ensures.value k) (known.plus-c2.ensures.value k) (known.xor_turn7-b2.ensures.value k)
+
+-- ---- The state
+
+pub state-start-returns {𝓁} : state-start-returns-goal {𝓁}
+unfolding word
+state-start-returns known = λ i. record {
+  w0 = 0x61707865; w1 = 0x3320646e; w2 = 0x79622d32; w3 = 0x6b206574;
+  w4 = known.word.ensures.value i; w5 = known.word-2.ensures.value i;
+  w6 = known.word-3.ensures.value i; w7 = known.word-4.ensures.value i;
+  w8 = known.word-5.ensures.value i; w9 = known.word-6.ensures.value i;
+  w10 = known.word-7.ensures.value i; w11 = known.word-8.ensures.value i;
+  w12 = 0; w13 = known.word-9.ensures.value i; w14 = known.word-10.ensures.value i;
+  w15 = known.word-11.ensures.value i;
+}
+
+-- ---- Eight blocks
+
+pub eight-double_round-returns {𝓁} : eight-double_round-returns-goal {𝓁}
+eight-double_round-returns known k =
+    double_by _ _ _ _ _ _ _ _ _ (known.quarter_round-a0.ensures.value k) (known.quarter_round-a1.ensures.value k)
+      (known.quarter_round-a2.ensures.value k) (known.quarter_round-a3.ensures.value k)
+      (known.quarter_round-w0.ensures.value k) (known.quarter_round-w1.ensures.value k)
+      (known.quarter_round-w2.ensures.value k) (known.quarter_round-w3.ensures.value k)
+    ∙ ap (λ s. double_round (state_in lane_of s k)) (sym known.fields_of-s.is)
+
+pub eight-double_rounds-loop-i-preserved {𝓁} : eight-double_rounds-loop-i-preserved-goal {𝓁}
+unfolding double_rounds
+eight-double_rounds-loop-i-preserved known k =
+    let small : known.args.count < 2 ^ 64 = rw (sym known.wide_words.address_space) known.ranges.count in
+    let next : known.args.count - (known.loop-i.i + 1) % address_space known.target
+        ≡ known.args.count - suc known.loop-i.i =
+      ap (λ width. known.args.count - (known.loop-i.i + 1) % width) known.wide_words.address_space
+      ∙ omega only (small, known.loop-i-test.is) in
+    let left : known.args.count - known.loop-i.i ≡ suc (known.args.count - suc known.loop-i.i) = omega in
+    ap (λ n. double_rounds n (state_in lane_of known.double_round-stirred.result k)) next
+    ∙ ap (double_rounds (known.args.count - suc known.loop-i.i)) (known.double_round-stirred.ensures.value k)
+    ∙ ap (λ n. double_rounds n (state_in lane_of known.loop-i.stirred k)) (sym left)
+    ∙ known.loop-i.invariant k
+
+pub eight-double_rounds-returns {𝓁} : eight-double_rounds-returns-goal {𝓁}
+unfolding double_rounds
+eight-double_rounds-returns known k =
+    let none : known.args.count - known.loop-i.i ≡ 0 = omega in
+    sym (ap (λ n. double_rounds n (state_in lane_of known.loop-i.stirred k)) none) ∙ known.loop-i.invariant k
+
+pub eight-add_words-returns {𝓁} : eight-add_words-returns-goal {𝓁}
+unfolding add_words
+eight-add_words-returns known k =
+    (λ i. record {
+      w0 = known.plus.ensures.value k i; w1 = known.plus-2.ensures.value k i;
+      w2 = known.plus-3.ensures.value k i; w3 = known.plus-4.ensures.value k i;
+      w4 = known.plus-5.ensures.value k i; w5 = known.plus-6.ensures.value k i;
+      w6 = known.plus-7.ensures.value k i; w7 = known.plus-8.ensures.value k i;
+      w8 = known.plus-9.ensures.value k i; w9 = known.plus-10.ensures.value k i;
+      w10 = known.plus-11.ensures.value k i; w11 = known.plus-12.ensures.value k i;
+      w12 = known.plus-13.ensures.value k i; w13 = known.plus-14.ensures.value k i;
+      w14 = known.plus-15.ensures.value k i; w15 = known.plus-16.ensures.value k i;
+    })
+    ∙ λ i. add_words (state_in lane_of (sym known.fields_of-s.is i) k) (state_in lane_of (sym known.fields_of-t.is i) k)
+
+pub eight-counted-returns {𝓁} : eight-counted-returns-goal {𝓁}
+eight-counted-returns known k below =
+    (λ i. record {
+      w0 = splatted _ k _ below known.splat.ensures.value i;
+      w1 = splatted _ k _ below known.splat-2.ensures.value i;
+      w2 = splatted _ k _ below known.splat-3.ensures.value i;
+      w3 = splatted _ k _ below known.splat-4.ensures.value i;
+      w4 = splatted _ k _ below known.splat-5.ensures.value i;
+      w5 = splatted _ k _ below known.splat-6.ensures.value i;
+      w6 = splatted _ k _ below known.splat-7.ensures.value i;
+      w7 = splatted _ k _ below known.splat-8.ensures.value i;
+      w8 = splatted _ k _ below known.splat-9.ensures.value i;
+      w9 = splatted _ k _ below known.splat-10.ensures.value i;
+      w10 = splatted _ k _ below known.splat-11.ensures.value i;
+      w11 = splatted _ k _ below known.splat-12.ensures.value i;
+      w12 =
+        (known.plus.ensures.value k
+          ∙ ap (λ it. add it (lane_of known.from_array.result k)) (splatted _ k _ below known.splat-13.ensures.value)
+          ∙ ap (add known.args.count) (ap (λ it. get_or it k 0) known.from_array.ensures.value ∙ counted_at k below)) i;
+      w13 = splatted _ k _ below known.splat-14.ensures.value i;
+      w14 = splatted _ k _ below known.splat-15.ensures.value i;
+      w15 = splatted _ k _ below known.splat-16.ensures.value i;
+    })
+    ∙ λ i. record (sym known.fields_of-from.is i) { w12 = add known.args.count k }
+
+pub eight-eight_blocks-returns {𝓁} : eight-eight_blocks-returns-goal {𝓁}
+unfolding block_words
+eight-eight_blocks-returns known k below =
+    let s = known.counted-s.ensures.value k below in
+    known.add_words.ensures.value k
+    ∙ ap (λ it. add_words it (state_in lane_of known.counted-s.result k)) (known.double_rounds.ensures.value k)
+    ∙ ap (λ it. add_words (double_rounds 10 it) it) s
+
+pub eight-columns-returns {𝓁} : eight-columns-returns-goal {𝓁}
+eight-columns-returns known k below =
+    (λ i. get_elem?
+      (known.k0.is i ∷ known.k1.is i ∷ known.k2.is i ∷ known.k3.is i
+        ∷ known.k4.is i ∷ known.k5.is i ∷ known.k6.is i ∷ known.k7.is i ∷ [])
+      k)
+    ∙ (λ i. get_elem?
+      (from_fours (known.low0.is i) (known.low1.is i) (known.low2.is i) (known.low3.is i)
+        (known.high0.is i) (known.high1.is i) (known.high2.is i) (known.high3.is i))
+      k)
+    ∙ (λ i. get_elem?
+      (from_twos (known.ab0.is i) (known.ab2.is i) (known.cd0.is i) (known.cd2.is i)
+        (known.ef0.is i) (known.ef2.is i) (known.gh0.is i) (known.gh2.is i))
+      k)
+    ∙ turned known.args.a known.args.b known.args.c known.args.d known.args.e known.args.f known.args.g known.args.h
+        known.ranges.a-length known.ranges.b-length known.ranges.c-length known.ranges.d-length known.ranges.e-length
+        known.ranges.f-length known.ranges.g-length known.ranges.h-length k below
+
+pub eight-xor_blocks-loop-k-init {𝓁} : eight-xor_blocks-loop-k-init-goal {𝓁}
+unfolding xor_blocks
+eight-xor_blocks-loop-k-init known = refl
+
+pub eight-xor_blocks-loop-k-preserved {𝓁} : eight-xor_blocks-loop-k-preserved-goal {𝓁}
+unfolding serialize xor_blocks
+eight-xor_blocks-loop-k-preserved known =
+    let k = known.loop-k.k in
+    let old = known.args.data.old in
+    let s = known.args.s.now in
+    let block_at : ℕ → List ℕ = λ n. serialize (state_in lane_of s n) in
+    let there = known.args.at + 64 * k in
+    let here = xor_blocks block_at known.args.at k old in
+    let inside : k < 8 = omega (known.loop-k-test.is, known.requires.blocks) in
+    let next : (k + 1) % address_space known.target ≡ suc k =
+      ap (λ width. (k + 1) % width) known.wide_words.address_space ∙ omega only inside in
+    let low : row_bytes known.element-low.value ≡ take 32 (block_at k) =
+      ap row_bytes (some-injective _ _ (sym known.element-low.is ∙ known.columns-low.ensures.value k inside))
+      ∙ ap (λ it. take 32 (serialize (state_in lane_of it k))) (sym known.fields_of-s.is) in
+    let high : row_bytes known.element-high.value ≡ drop 32 (block_at k) =
+      ap row_bytes (some-injective _ _ (sym known.element-high.is ∙ known.columns-high.ensures.value k inside))
+      ∙ ap (λ it. drop 32 (serialize (state_in lane_of it k))) (sym known.fields_of-s.is) in
+    known.xor_row-2.ensures.value
+    ∙ (λ i. xor_at (there + 32) (high i) (known.xor_row.ensures.value i))
+    ∙ (λ i. xor_at (there + 32) (drop 32 (block_at k)) (xor_at there (low i) (known.loop-k.invariant i)))
+    ∙ in_two there 32 (block_at k) here ∙ ap (λ n. xor_blocks block_at known.args.at n old) (sym next)
+
+-- ---- Two blocks
+
+pub two-double_round-returns {𝓁} : two-double_round-returns-goal {𝓁}
+two-double_round-returns known h below =
+    let s : Rows =
+      record { a = known.fields_of-s.a; b = known.fields_of-s.b; c = known.fields_of-s.c; d = known.fields_of-s.d } in
+    let one = known.quarter_round-a1 in
+    let two = known.quarter_round-a3 in
+    let b2 = known.b2.is ∙ is_by_1 one.result.1 one.range-field-1-length in
+    let c2 = known.c2.is ∙ is_by_2 one.result.2 one.range-field-2-length in
+    let d2 = known.d2.is ∙ is_by_3 one.result.3 one.range-field-3-length in
+    let b4 = known.b4.is ∙ is_by_3 two.result.1 two.range-field-1-length in
+    let c4 = known.c4.is ∙ is_by_2 two.result.2 two.range-field-2-length in
+    let d4 = known.d4.is ∙ is_by_1 two.result.3 two.range-field-3-length in
+    let step : (k : ℕ)
+        → (lane_of two.result.0 k, lane_of two.result.1 k, lane_of two.result.2 k, lane_of two.result.3 k)
+          ≡ quarter_round (lane_of one.result.0 k) (lane_of (swizzled by_1 one.result.1) k)
+              (lane_of (swizzled by_2 one.result.2) k) (lane_of (swizzled by_3 one.result.3) k) = λ k.
+      two.ensures.value k
+      ∙ λ i. quarter_round (lane_of one.result.0 k) (lane_of (b2 i) k) (lane_of (c2 i) k) (lane_of (d2 i) k) in
+    let back : Rows =
+      record {
+        a = two.result.0; b = swizzled by_3 two.result.1; c = swizzled by_2 two.result.2;
+        d = swizzled by_1 two.result.3;
+      } in
+    (λ i. half (record { a = two.result.0; b = b4 i; c = c4 i; d = d4 i }) h)
+    ∙ both (λ h. half back h ≡ double_round (half s h))
+        (double_by (half s 0) _ _ _ _ _ _ _ _ (one.ensures.value 0) (one.ensures.value 1) (one.ensures.value 2)
+          (one.ensures.value 3) (step 0) (step 1) (step 2) (step 3))
+        (double_by (half s 1) _ _ _ _ _ _ _ _ (one.ensures.value 4) (one.ensures.value 5) (one.ensures.value 6)
+          (one.ensures.value 7) (step 4) (step 5) (step 6) (step 7))
+        h below
+    ∙ ap (λ s. double_round (half s h)) (sym known.fields_of-s.is)
+
+pub two-double_rounds-loop-i-preserved {𝓁} : two-double_rounds-loop-i-preserved-goal {𝓁}
+unfolding double_rounds
+two-double_rounds-loop-i-preserved known h below =
+    let small : known.args.count < 2 ^ 64 = rw (sym known.wide_words.address_space) known.ranges.count in
+    let next : known.args.count - (known.loop-i.i + 1) % address_space known.target
+        ≡ known.args.count - suc known.loop-i.i =
+      ap (λ width. known.args.count - (known.loop-i.i + 1) % width) known.wide_words.address_space
+      ∙ omega only (small, known.loop-i-test.is) in
+    let left : known.args.count - known.loop-i.i ≡ suc (known.args.count - suc known.loop-i.i) = omega in
+    ap (λ n. double_rounds n (half known.double_round-stirred.result h)) next
+    ∙ ap (double_rounds (known.args.count - suc known.loop-i.i)) (known.double_round-stirred.ensures.value h below)
+    ∙ ap (λ n. double_rounds n (half known.loop-i.stirred h)) (sym left)
+    ∙ known.loop-i.invariant h below
+
+pub two-double_rounds-returns {𝓁} : two-double_rounds-returns-goal {𝓁}
+unfolding double_rounds
+two-double_rounds-returns known h below =
+    let none : known.args.count - known.loop-i.i ≡ 0 = omega in
+    sym (ap (λ n. double_rounds n (half known.loop-i.stirred h)) none) ∙ known.loop-i.invariant h below
+
+pub two-paired-returns-clause-first {𝓁} : two-paired-returns-clause-first-goal {𝓁}
+two-paired-returns-clause-first known =
+    (λ i. half
+      (record {
+        a = known.from_array.ensures.value i; b = known.from_array-2.ensures.value i;
+        c = known.from_array-3.ensures.value i; d = known.from_array-4.ensures.value i;
+      })
+      0)
+    ∙ λ i. record (sym known.fields_of-from.is i) { w12 = known.args.first }
+
+pub two-paired-returns-clause-second {𝓁} : two-paired-returns-clause-second-goal {𝓁}
+two-paired-returns-clause-second known =
+    (λ i. half
+      (record {
+        a = known.from_array.ensures.value i; b = known.from_array-2.ensures.value i;
+        c = known.from_array-3.ensures.value i; d = known.from_array-4.ensures.value i;
+      })
+      1)
+    ∙ λ i. record (sym known.fields_of-from.is i) { w12 = known.args.second }
+
+pub two-two_blocks-returns-clause-first {𝓁} : two-two_blocks-returns-clause-first-goal {𝓁}
+unfolding block_words
+two-two_blocks-returns-clause-first known =
+    let s : Rows =
+      record { a = known.fields_of-s.a; b = known.fields_of-s.b; c = known.fields_of-s.c; d = known.fields_of-s.d } in
+    let t : Rows =
+      record { a = known.fields_of-t.a; b = known.fields_of-t.b; c = known.fields_of-t.c; d = known.fields_of-t.d } in
+    let sum : Rows =
+      record { a = known.plus-a.result; b = known.plus-b.result; c = known.plus-c.result; d = known.plus-d.result } in
+    first_half sum known.plus-a.range-length known.plus-b.range-length known.plus-c.range-length
+      known.plus-d.range-length
+    ∙ ap serialize
+        (sums_by 0 s t sum known.plus-a.ensures.value known.plus-b.ensures.value known.plus-c.ensures.value
+            known.plus-d.ensures.value
+          ∙ (λ i. add_words (half (sym known.fields_of-t.is i) 0) (half (sym known.fields_of-s.is i) 0))
+          ∙ ap (λ it. add_words it (half known.paired-s.result 0)) (known.double_rounds-t.ensures.value 0 omega)
+          ∙ ap (λ it. add_words (double_rounds 10 it) it) known.paired-s.ensures.first)
+
+pub two-two_blocks-returns-clause-second {𝓁} : two-two_blocks-returns-clause-second-goal {𝓁}
+unfolding block_words
+two-two_blocks-returns-clause-second known =
+    let s : Rows =
+      record { a = known.fields_of-s.a; b = known.fields_of-s.b; c = known.fields_of-s.c; d = known.fields_of-s.d } in
+    let t : Rows =
+      record { a = known.fields_of-t.a; b = known.fields_of-t.b; c = known.fields_of-t.c; d = known.fields_of-t.d } in
+    let sum : Rows =
+      record { a = known.plus-a.result; b = known.plus-b.result; c = known.plus-c.result; d = known.plus-d.result } in
+    second_half sum known.plus-a.range-length known.plus-b.range-length known.plus-c.range-length
+      known.plus-d.range-length
+    ∙ ap serialize
+        (sums_by 1 s t sum known.plus-a.ensures.value known.plus-b.ensures.value known.plus-c.ensures.value
+            known.plus-d.ensures.value
+          ∙ (λ i. add_words (half (sym known.fields_of-t.is i) 1) (half (sym known.fields_of-s.is i) 1))
+          ∙ ap (λ it. add_words it (half known.paired-s.result 1)) (known.double_rounds-t.ensures.value 1 omega)
+          ∙ ap (λ it. add_words (double_rounds 10 it) it)
+              (known.paired-s.ensures.second
+                ∙ ap (λ n. record known.args.from.now { w12 = n }) known.wrapping_add.ensures.value))
+
+-- ---- The text
+
+pub xor-xor_row-returns {𝓁} : xor-xor_row-returns-goal {𝓁}
+xor-xor_row-returns known =
+    let old = known.args.data.old in
+    let at = known.args.at in
+    let key = row_bytes known.args.row in
+    let is_key : known.to_le_bytes.result ≡ key =
+      bytes_in_rows known.args.row known.to_le_bytes.result
+        (known.to_le_bytes.range-length ∙ ap (λ n. 4 * n) (sym known.ranges.row-length))
+        (λ i below. known.to_le_bytes.ensures.value i (omega (below, known.ranges.row-length))) in
+    let xored : known.chunk_at_mut-chunk.result.new ≡ zip_with bit_xor (take 32 (drop at old)) key =
+      known.end-chunk ∙ known.to_array-chunk.ensures.value ∙ known.bitxor.ensures.value
+      ∙ ap (λ it. zip_with bit_xor it known.to_le_bytes.result)
+          (known.from_array.ensures.value ∙ known.chunk_at_mut-chunk.ensures.before)
+      ∙ ap (zip_with bit_xor (take 32 (drop at old))) is_key in
+    let long : length known.chunk_at_mut-chunk.result.new ≡ 32 =
+      ap length (known.end-chunk) ∙ known.to_array-chunk.range-length in
+    let long_key : length key ≡ 32 = ap length (sym is_key) ∙ known.to_le_bytes.range-length in
+    known.end-data ∙ known.chunk_at_mut-chunk.ensures.after long
+    ∙ ap (λ it. take at old ++ it ++ drop (at + 32) old) xored ∙ put_back_at at key old long_key known.requires
+
+pub xor-xor_bytes-loop-i-init {𝓁} : xor-xor_bytes-loop-i-init-goal {𝓁}
+xor-xor_bytes-loop-i-init known = sym (nothing_yet known.args.at known.args.data.old)
+
+pub xor-xor_bytes-loop-i-preserved {𝓁} : xor-xor_bytes-loop-i-preserved-goal {𝓁}
+xor-xor_bytes-loop-i-preserved known =
+    let old = known.args.data.old in
+    let at = known.args.at in
+    let i = known.loop-i.i in
+    let key = known.args.key.now in
+    let here = xor_at at (take i key) old in
+    let small : known.args.count < 2 ^ 64 = rw (sym known.wide_words.address_space) known.ranges.count in
+    let next : (i + 1) % address_space known.target ≡ suc i =
+      ap (λ width. (i + 1) % width) known.wide_words.address_space ∙ omega only (small, known.loop-i-test.is) in
+    let in_key : i < length key = omega (known.ranges.key-length, known.requires.key, known.loop-i-test.is) in
+    let byte : known.element-data.value ≡ get_or here (at + i) 0 =
+      sym (got known.loop-i.data (at + i) known.element-data.value known.element-data.is)
+      ∙ ap (λ it. get_or it (at + i) 0) known.loop-i.invariant in
+    let other : known.element-key.value ≡ get_or key i 0 =
+      sym (got key i known.element-key.value known.element-key.is) in
+    (λ j. set (known.loop-i.invariant j) (at + i) (bit_xor (byte j) (other j)))
+    ∙ one_more at i key old in_key ∙ ap (λ n. xor_at at (take n key) old) (sym next)
+
+pub xor-xor_block-returns {𝓁} : xor-xor_block-returns-goal {𝓁}
+xor-xor_block-returns known =
+    let low = spell known.args.block.0 known.ranges.block-field-0-length in
+    let high = spell known.args.block.1 known.ranges.block-field-1-length in
+    known.end-data ∙ known.xor_row-2.ensures.value
+    ∙ (λ i. xor_at (known.args.at + 32) (row_bytes (high i)) (known.xor_row.ensures.value i))
+    ∙ (λ i. xor_at (known.args.at + 32) (row_bytes (spelled known.args.block.1))
+        (xor_at known.args.at (row_bytes (low i)) known.args.data.old))
+    ∙ in_two known.args.at 32 (row_bytes (spelled known.args.block.0) ++ row_bytes (spelled known.args.block.1))
+        known.args.data.old
+    ∙ λ i. xor_at known.args.at (row_bytes (sym low i) ++ row_bytes (sym high i)) known.args.data.old
+
+pub xor-bytes_of-returns {𝓁} : xor-bytes_of-returns-goal {𝓁}
+xor-bytes_of-returns known =
+    let long : length (row_bytes known.args.block.0 ++ row_bytes known.args.block.1) ≡ 64 =
+      λ i. length
+        (row_bytes (spell known.args.block.0 known.ranges.block-field-0-length i)
+          ++ row_bytes (spell known.args.block.1 known.ranges.block-field-1-length i)) in
+    known.xor_block.ensures.value
+    ∙ into_zeros (row_bytes known.args.block.0 ++ row_bytes known.args.block.1) 64 long
+
+pub xor-ChaCha20_ctr32-many-init {𝓁} : xor-ChaCha20_ctr32-many-init-goal {𝓁}
+unfolding so_far
+xor-ChaCha20_ctr32-many-init known = (omega, refl, omega)
+
+pub xor-ChaCha20_ctr32-many-preserved {𝓁} : xor-ChaCha20_ctr32-many-preserved-goal {𝓁}
+xor-ChaCha20_ctr32-many-preserved known =
+    let from : Words = start known.args.key.now known.args.iv.now in
+    let position = 64 * known.args.counter in
+    let old = known.args.text.old in
+    let at = known.many.at in
+    let count = known.if-len-lt512.count in
+    let len : known.len-len.result ≡ length old = known.len-len.ensures.value in
+    let fits : (count ≤ 8) × (at + 64 * count ≤ length old) =
+      elim known.if-len-lt512.branch [
+        | inl way ↦
+          (omega (way.count-is, way.count.is, way.if-len-lt512.is),
+           omega (way.count-is, way.count.is, len, known.many-test.is))
+        | inr way ↦ (omega (way.count-is), omega (way.count-is, way.if-len-lt512.is, len))
+      ] in
+    let starts : (position + at) % 64 ≡ 0 = omega only (known.many.invariant.2) in
+    let is_block : (k : ℕ)
+        → k < count
+        → serialize (state_in lane_of known.eight_blocks.result k) ≡ block from ((position + at) / 64 + k) = λ k below.
+      let same : add (known.args.counter + at / 64) k ≡ (position + at) / 64 + k =
+        omega only (known.requires, known.many.invariant.2, fits.0, fits.1, below) in
+      ap serialize (known.eight_blocks.ensures.value k (omega (below, fits.0)))
+      ∙ ap₂ block known.start-from.ensures.value same in
+    (omega (known.at.is, fits.1),
+     known.xor_blocks.ensures.value
+     ∙ ap (xor_blocks (λ k. serialize (state_in lane_of known.eight_blocks.result k)) at count) known.many.invariant.1
+     ∙ next_blocks from at count position old (λ k. serialize (state_in lane_of known.eight_blocks.result k)) starts
+         is_block
+     ∙ ap (λ n. so_far from n position old) (sym known.at.is),
+     omega only (known.at.is, known.many.invariant.2))
+
+pub xor-ChaCha20_ctr32-returns {𝓁} : xor-ChaCha20_ctr32-returns-goal {𝓁}
+xor-ChaCha20_ctr32-returns known =
+    let from : Words = start known.args.key.now known.args.iv.now in
+    let position = 64 * known.args.counter in
+    let at = known.many.at in
+    let old = known.args.text.old in
+    let len : known.len-len.result ≡ length old = known.len-len.ensures.value in
+    let here = known.many.invariant in
+    elim known.if-at-len.branch [
+      | inl way ↦
+        let two = way.two_blocks-first in
+        let starts : (position + at) % 64 ≡ 0 = omega only here.2 in
+        let number : known.args.counter + at / 64 ≡ (position + at) / 64 = omega only here.2 in
+        let first : row_bytes two.result.0.0 ++ row_bytes two.result.0.1 ≡ block from ((position + at) / 64) =
+          two.ensures.first ∙ ap₂ block known.start-from.ensures.value number in
+        let second : row_bytes two.result.1.0 ++ row_bytes two.result.1.1
+            ≡ block from (add ((position + at) / 64) 1) =
+          two.ensures.second ∙ ap₂ block known.start-from.ensures.value (ap (λ n. add n 1) number) in
+        let bytes = row_bytes way.if-len-gt64.last.0 ++ row_bytes way.if-len-gt64.last.1 in
+        let last : IsLast from way.if-len-gt64.at position old way.if-len-gt64.text bytes =
+          elim way.if-len-gt64.branch [
+            | inl full ↦
+              rw (full.at-is ∙ full.at.is, full.last-is, full.text-is)
+                (one_before from at position old full.borrow-xor_block.new
+                  (row_bytes two.result.0.0 ++ row_bytes two.result.0.1)
+                  (row_bytes two.result.1.0 ++ row_bytes two.result.1.1) (omega (full.if-len-gt64.is, len))
+                  (omega (known.many-test.is, len)) known.requires starts first second
+                  (full.xor_block.ensures.value
+                    ∙ ap (xor_at at (row_bytes two.result.0.0 ++ row_bytes two.result.0.1)) here.1))
+            | inr part ↦
+              rw (part.at-is, part.last-is, part.text-is)
+                (here.0, omega (part.if-len-gt64.is, len), starts, here.1, first)
+          ] in
+        known.end-text ∙ way.text-is ∙ way.xor_bytes.ensures.value
+        ∙ ap
+            (λ it. xor_at way.if-len-gt64.at (take (known.len-len.result - way.if-len-gt64.at) it) way.if-len-gt64.text)
+            way.bytes_of.ensures.value
+        ∙ last_text from way.if-len-gt64.at position (known.len-len.result - way.if-len-gt64.at) old
+            way.if-len-gt64.text bytes last (omega (last.0, len))
+      | inr way ↦
+        known.end-text ∙ way.text-is ∙ here.1 ∙ at_the_end from at position old (omega (way.if-at-len.is, len))
+    ]

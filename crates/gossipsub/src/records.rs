@@ -1,0 +1,186 @@
+// The messages that were seen: whether they are good, who sent them, and for a few
+// heartbeats their data.
+
+use p2p_sha256::sha256;
+use p2p_table::Table;
+
+/// The name of a message, which has 20 bytes on Ethereum.
+pub type MessageId = [u8; 20];
+
+/// What the user of the library thinks of a message.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Verdict {
+    /// It is sent on.
+    Accept,
+    /// It isn't sent on, and nobody is blamed.
+    Ignore,
+    /// It isn't sent on, and those who sent it lose score.
+    Reject,
+}
+
+pub struct Record {
+    pub id: MessageId,
+    pub topic: usize,
+    /// Nothing before the user has said what it thinks.
+    pub verdict: Option<Verdict>,
+    /// When it came, and when the verdict did.
+    pub arrived: u64,
+    pub decided: u64,
+    /// The heartbeat in which it was accepted.
+    pub beat: u64,
+    /// Kept until the verdict, and for some heartbeats after it if that is `Accept`.
+    pub data: Vec<u8>,
+    /// The numbers of those who sent it, as long as the data is kept.
+    pub senders: Vec<u64>,
+    /// Who has asked for it, and how often.
+    pub asked: Vec<(u64, u32)>,
+}
+
+pub struct Records {
+    /// Hides from others which ids share a place in the table.
+    secret: [u8; 32],
+    /// Where the records are, counted from the first one ever.
+    places: Table<(u64, u64), u64>,
+    /// How many records were dropped before the first one that is kept.
+    dropped: u64,
+    list: Vec<Record>,
+    /// Those whose data is kept, as places like those in the table.
+    fresh: Vec<u64>,
+    /// How many wait for a verdict.
+    pending: usize,
+}
+
+impl Records {
+    pub fn new(secret: &[u8; 32]) -> Records {
+        Records {
+            secret: *secret,
+            places: Table::new(),
+            dropped: 0,
+            list: Vec::new(),
+            fresh: Vec::new(),
+            pending: 0,
+        }
+    }
+
+    fn key(&self, id: &MessageId) -> (u64, u64) {
+        let mut text = self.secret.to_vec();
+        text.extend_from_slice(id);
+        let h = sha256(&text);
+        (
+            u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]),
+            u64::from_le_bytes([h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]]),
+        )
+    }
+
+    pub fn has(&self, id: &MessageId) -> bool {
+        self.places.contains(&self.key(id))
+    }
+
+    fn at(&mut self, place: u64) -> Option<&mut Record> {
+        let index = place.checked_sub(self.dropped)?;
+        self.list.get_mut(index as usize)
+    }
+
+    pub fn get(&mut self, id: &MessageId) -> Option<&mut Record> {
+        let place = *self.places.get(&self.key(id))?;
+        self.at(place)
+    }
+
+    /// Notes the verdict on a message that waits for one.
+    pub fn decide(&mut self, id: &MessageId, verdict: Verdict) -> Option<&mut Record> {
+        if self.get(id)?.verdict.is_some() {
+            return None;
+        }
+        self.pending = self.pending.saturating_sub(1);
+        let record = self.get(id)?;
+        record.verdict = Some(verdict);
+        Some(record)
+    }
+
+    /// Adds a message that wasn't seen before.
+    pub fn add(&mut self, record: Record) {
+        let place = self.dropped.saturating_add(self.list.len() as u64);
+        self.places.insert(self.key(&record.id), place);
+        if record.verdict.is_none() {
+            self.pending = self.pending.saturating_add(1);
+        }
+        self.list.push(record);
+        self.fresh.push(place);
+    }
+
+    /// The ids of a topic's messages that were accepted in the last heartbeats, from
+    /// number `from` on.
+    pub fn recent(&mut self, topic: usize, from: u64) -> Vec<MessageId> {
+        let mut out = Vec::new();
+        let fresh = std::mem::take(&mut self.fresh);
+        for place in &fresh {
+            if let Some(record) = self.at(*place) {
+                let is_accepted = record.verdict == Some(Verdict::Accept);
+                if record.topic == topic && is_accepted && record.beat >= from {
+                    out.push(record.id);
+                }
+            }
+        }
+        self.fresh = fresh;
+        out
+    }
+
+    /// Drops the data that is no longer needed, and the records that came before
+    /// `expired`. Those accepted from heartbeat `from` on keep their data.
+    pub fn clean(&mut self, from: u64, expired: u64) {
+        let fresh = std::mem::take(&mut self.fresh);
+        let mut kept = Vec::new();
+        let mut given_up = 0usize;
+        for place in fresh {
+            let Some(record) = self.at(place) else {
+                continue;
+            };
+            let keeps = match record.verdict {
+                None => {
+                    let keeps = record.arrived >= expired;
+                    given_up = given_up.saturating_add(!keeps as usize);
+                    keeps
+                }
+                Some(Verdict::Accept) => record.beat >= from,
+                Some(_) => false,
+            };
+            if keeps {
+                kept.push(place);
+            } else {
+                // A verdict that comes this late has no effect.
+                record.verdict = Some(record.verdict.unwrap_or(Verdict::Ignore));
+                record.data = Vec::new();
+                record.senders = Vec::new();
+                record.asked = Vec::new();
+            }
+        }
+        self.fresh = kept;
+        self.pending = self.pending.saturating_sub(given_up);
+        let mut old = 0usize;
+        for record in &self.list {
+            if record.arrived >= expired {
+                break;
+            }
+            old = old.saturating_add(1);
+        }
+        // Moving the rest costs time, so many are dropped at once.
+        if old > 0 && old >= self.list.len() / 4 {
+            let list = std::mem::take(&mut self.list);
+            let mut index = 0usize;
+            for record in list {
+                if index >= old {
+                    self.list.push(record);
+                }
+                index = index.saturating_add(1);
+            }
+            self.dropped = self.dropped.saturating_add(old as u64);
+            let dropped = self.dropped;
+            self.places.retain(|_, place| *place >= dropped);
+        }
+    }
+
+    /// How many messages wait for a verdict.
+    pub fn pending(&self) -> usize {
+        self.pending
+    }
+}

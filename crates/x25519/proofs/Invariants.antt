@@ -1,0 +1,75 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.x25519.crate.given use
+    curve-add-given, curve-agree-given, curve-carry-given, curve-invert-given, curve-mul-given,
+    curve-pack-given, curve-sub-given, curve-swap-given, curve-unpack-given, curve-x25519-given
+from RattleGenerated.Prelude use ⊤, ◌-◌, ◌<◌, ◌≤◌
+
+abbrev pub curve-carry {𝓁} : curve-carry-given {𝓁, _}
+curve-carry = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 16 - now.i;
+}
+
+abbrev pub curve-swap {𝓁} : curve-swap-given {𝓁, _}
+curve-swap = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 16 - now.i;
+}
+
+abbrev pub curve-add {𝓁} : curve-add-given {𝓁, _}
+curve-add = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 16 - now.i;
+}
+
+abbrev pub curve-sub {𝓁} : curve-sub-given {𝓁, _}
+curve-sub = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 16 - now.i;
+}
+
+abbrev pub curve-mul {𝓁} : curve-mul-given {𝓁, _}
+curve-mul = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 16 - now.i;
+  loop-j = λ now. now.i < 16;
+  loop-j-measure = λ now. 16 - now.j;
+  loop-i-2 = λ now. ⊤;
+  loop-i-2-measure = λ now. 15 - now.i;
+}
+
+abbrev pub curve-invert {𝓁} : curve-invert-given {𝓁, _}
+curve-invert = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. now.i;
+}
+
+abbrev pub curve-unpack {𝓁} : curve-unpack-given {𝓁, _}
+curve-unpack = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 16 - now.i;
+}
+
+abbrev pub curve-pack {𝓁} : curve-pack-given {𝓁, _}
+curve-pack = record {
+  loop-round = λ now. ⊤;
+  loop-round-measure = λ now. 2 - now.round;
+  loop-i = λ now. 1 ≤ now.i;
+  loop-i-measure = λ now. 15 - now.i;
+  loop-i-2 = λ now. ⊤;
+  loop-i-2-measure = λ now. 16 - now.i;
+}
+
+abbrev pub curve-x25519 {𝓁} : curve-x25519-given {𝓁, _}
+curve-x25519 = record {
+  loop-i = λ now. now.i ≤ 255;
+  loop-i-measure = λ now. now.i;
+}
+
+abbrev pub curve-agree {𝓁} : curve-agree-given {𝓁, _}
+curve-agree = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 32 - now.i;
+}

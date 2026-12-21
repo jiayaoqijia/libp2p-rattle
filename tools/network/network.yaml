@@ -1,0 +1,21 @@
+# A private network for tools/network/run.sh: one node each of the clients that speak yamux
+# over TCP. Lighthouse and Prysm always do, and Teku if it is asked to. Each of them also
+# dials the peer that listens on the host, whose id run.sh puts in for PEER.
+participants:
+  - el_type: geth
+    cl_type: lighthouse
+    cl_log_level: debug
+    cl_extra_params: ["--boot-nodes=/ip4/172.17.0.1/tcp/9300/p2p/PEER"]
+  - el_type: geth
+    cl_type: prysm
+    cl_log_level: debug
+    cl_extra_params: ["--peer=/ip4/172.17.0.1/tcp/9300/p2p/PEER"]
+  - el_type: geth
+    cl_type: teku
+    cl_extra_params:
+      - "--Xp2p-yamux-enabled=true"
+      - "--p2p-static-peers=/ip4/172.17.0.1/tcp/9300/p2p/PEER"
+network_params:
+  network: kurtosis
+  preset: mainnet
+additional_services: []

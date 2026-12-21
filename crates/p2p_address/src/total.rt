@@ -1,0 +1,16 @@
+// The crate's root in the builds with proofs, where `lib.rs` can't say this: all
+// functions here end, and none of them panics.
+
+#![dialect(Rust)]
+#![total]
+#![targets("x86_64-linux")]
+
+mod base58;
+mod keys;
+mod multiaddr;
+mod peer;
+
+pub use base58::{from_base32, from_base58, to_base58};
+pub use keys::{PublicKey, SecretKey, read_der, write_der};
+pub use multiaddr::{Bare, Multiaddr, Part};
+pub use peer::PeerId;

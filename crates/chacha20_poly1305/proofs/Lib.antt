@@ -1,0 +1,122 @@
+-- Copyright 2026 The openssl-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The answers to the goals that the default tactic leaves.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Tags
+pub mod Vectors
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌-◌, ◌<◌
+from Rattle.chacha.specs.Lemmas use encrypt-twice, length-encrypt
+from Rattle.chacha.specs.Rfc use chacha20_encrypt, start
+from Rattle.chacha20_poly1305.crate.needs use
+    ChaCha20_Poly1305_open-returns-clause-undoes-goal,
+    ChaCha20_Poly1305_open-returns-then-not-ChaCha20_Poly1305_supported-clause-undoes-goal,
+    ChaCha20_Poly1305_open-returns-then-not-same-clause-undoes-goal,
+    mac-returns-goal,
+    pad16-returns-goal,
+    same-loop-i-init-goal,
+    same-loop-i-preserved-goal
+from Rattle.chacha20_poly1305.crate.proofs.Tags use one-more, same-self, still-zero
+from Rattle.chacha20_poly1305.specs.Rfc use P_MAX, same, tag
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.poly1305.specs.Rfc use poly1305_mac
+from native.Bool use eqb, leb-eq-false_iff
+from native.List use length, replicate, take, take-replicate
+from std.Bool use false≢true, ◌&&◌
+from std.List use List, [], ◌++◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (auto)
+
+-- ---- Two tags
+
+pub same-loop-i-init {𝓁} : same-loop-i-init-goal {𝓁}
+unfolding same
+same-loop-i-init known = (omega, refl)
+
+pub same-loop-i-preserved {𝓁} : same-loop-i-preserved-goal {𝓁}
+same-loop-i-preserved known =
+    let a : List ℕ = known.args.a.now in
+    let b : List ℕ = known.args.b.now in
+    let i : ℕ = known.loop-i.i in
+    let up : suc i ≡ known.i.result = omega known.i.is in
+    (omega (known.i.is, known.loop-i-test.is),
+     ap (λ d. eqb d 0) known.differ.is
+     ∙ still-zero known.loop-i.differ known.element-a.value known.element-b.value
+     ∙ ap (λ s. s && eqb known.element-a.value known.element-b.value) known.loop-i.invariant.1
+     ∙ one-more a b i known.element-a.value known.element-b.value known.element-a.is known.element-b.is
+     ∙ ap (λ n. same (take n a) (take n b)) up)
+
+-- ---- The tag
+
+pub pad16-returns {𝓁} : pad16-returns-goal {𝓁}
+pad16-returns known =
+    let count = (16 - known.args.len % 16) % 16 in
+    known.split_at.ensures.front ∙ ap (take count) known.requires ∙ take-replicate count 16 0
+    ∙ ap (λ n. replicate n 0) {y = count} (omega only)
+
+pub mac-returns {𝓁} : mac-returns-goal {𝓁}
+unfolding tag
+mac-returns known =
+    let key = known.poly1305_key_gen.result in
+    let A = known.args.aad.now in
+    let C = known.args.text.now in
+    let first = known.Poly1305_Update.ensures.value key [] known.Poly1305_Init-ctx.ensures.value in
+    let padded = known.Poly1305_Update-2.ensures.value key A first in
+    let m3 = A ++ known.pad16.result.now in
+    let text = known.Poly1305_Update-3.ensures.value key m3 padded in
+    let m4 = m3 ++ C in
+    let padded2 = known.Poly1305_Update-4.ensures.value key m4 text in
+    let m5 = m4 ++ known.pad16-2.result.now in
+    let length1 = known.Poly1305_Update-5.ensures.value key m5 padded2 in
+    let m6 = m5 ++ known.to_le_bytes.result in
+    let length2 = known.Poly1305_Update-6.ensures.value key m6 length1 in
+    let pad : ℕ → List ℕ = λ n. replicate ((16 - n % 16) % 16) 0 in
+    let zeros : known.pad16.result.now ≡ pad (length A) = known.pad16.ensures.value ∙ ap pad known.len.ensures.value in
+    let zeros2 : known.pad16-2.result.now ≡ pad (length C) =
+      known.pad16-2.ensures.value ∙ ap pad known.len-2.ensures.value in
+    let size : known.to_le_bytes.result ≡ little_endian 8 (length A) =
+      known.to_le_bytes.ensures.value ∙ ap (little_endian 8) known.len-3.ensures.value in
+    let size2 : known.to_le_bytes-2.result ≡ little_endian 8 (length C) =
+      known.to_le_bytes-2.ensures.value ∙ ap (little_endian 8) known.len-4.ensures.value in
+    known.Poly1305_Final.ensures.value key (m6 ++ known.to_le_bytes-2.result) length2
+    ∙ λ i. poly1305_mac (known.poly1305_key_gen.ensures.value i)
+        (A ++ zeros i ++ C ++ zeros2 i ++ size i ++ size2 i)
+
+-- ---- What was sealed opens
+
+pub ChaCha20_Poly1305_open-returns-then-not-ChaCha20_Poly1305_supported-clause-undoes {𝓁} :
+    ChaCha20_Poly1305_open-returns-then-not-ChaCha20_Poly1305_supported-clause-undoes-goal {𝓁}
+ChaCha20_Poly1305_open-returns-then-not-ChaCha20_Poly1305_supported-clause-undoes known plaintext fits sealed =
+    let from = start known.args.key.now known.args.iv.now in
+    let same_length : length known.args.text.old ≡ length plaintext =
+      ap (λ p. length p.0) sealed ∙ length-encrypt from 64 plaintext in
+    let too_long : P_MAX < known.len.result =
+      (leb-eq-false_iff known.len.result P_MAX).0
+        (sym known.ChaCha20_Poly1305_supported.ensures.value ∙ known.if-not-ChaCha20_Poly1305_supported.is) in
+    absurd (omega only (too_long, known.len.ensures.value, same_length, fits))
+
+pub ChaCha20_Poly1305_open-returns-then-not-same-clause-undoes {𝓁} :
+    ChaCha20_Poly1305_open-returns-then-not-same-clause-undoes-goal {𝓁}
+ChaCha20_Poly1305_open-returns-then-not-same-clause-undoes known plaintext fits sealed =
+    let right : known.mac.result ≡ known.args.tag.now =
+      known.mac.ensures.value
+      ∙ ap (tag known.args.key.now known.args.iv.now known.args.aad.now) (ap (λ p. p.0) sealed)
+      ∙ sym (ap (λ p. p.1) sealed) in
+    absurd
+      (false≢true
+        (sym known.if-not-same.is ∙ known.same.ensures.value ∙ ap (same known.args.tag.now) right
+        ∙ same-self known.args.tag.now))
+
+pub ChaCha20_Poly1305_open-returns-clause-undoes {𝓁} : ChaCha20_Poly1305_open-returns-clause-undoes-goal {𝓁}
+ChaCha20_Poly1305_open-returns-clause-undoes known plaintext fits sealed =
+    let key = known.args.key.now in
+    let iv = known.args.iv.now in
+    (refl,
+     known.end-text ∙ known.ChaCha20_ctr32.ensures.value ∙ ap (chacha20_encrypt key 1 iv) (ap (λ p. p.0) sealed)
+     ∙ encrypt-twice (start key iv) 64 plaintext)

@@ -1,0 +1,15 @@
+[package]
+name = "gossipsub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+p2p_address = { path = "../p2p_address" }
+p2p_sha256 = { path = "../p2p_sha256" }
+p2p_table = { path = "../p2p_table" }
+p2p_wire = { path = "../p2p_wire" }

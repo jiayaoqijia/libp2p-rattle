@@ -2,7 +2,7 @@
 
 This page says what the proofs are about, what they take for granted, and where they could
 mislead you. It follows the one of
-[eth-cl-rattle](https://github.com/jiayaoqijia/eth-cl-rattle/blob/main/SOUNDNESS.md).
+[eth-cl-rattle](https://github.com/alt-research/eth-cl-rattle/blob/main/SOUNDNESS.md).
 
 What you would like to know is: *this code speaks libp2p, and nobody can fool or stop it.*
 What is proved is less: *no input makes it panic, run forever or have undefined behavior.*

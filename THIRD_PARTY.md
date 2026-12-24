@@ -10,7 +10,7 @@ All of them are under the same license as this one.
 
 | Here | From | Changes |
 |---|---|---|
-| `crates/p2p_sha256` | [eth-cl-rattle](https://github.com/jiayaoqijia/eth-cl-rattle), `crates/hashes`, at 662f654 with later work on the same files | Only SHA-256 and HMAC, on one block at a time |
+| `crates/p2p_sha256` | [eth-cl-rattle](https://github.com/alt-research/eth-cl-rattle), `crates/hashes`, at 662f654 with later work on the same files | Only SHA-256 and HMAC, on one block at a time |
 | `crates/p2p_table` | The same, `crates/table` | Only its name |
 | `crates/p2p_snappy` | The same, `crates/snappy` | Only the raw format, without frames |
 | `crates/p2p_secp256k1` | [eth-rattle](https://github.com/jiayaoqijia/eth-rattle), `crates/curves`, at e963488 | Only secp256k1. The loops were rewritten so that they are proved to end. `verify` and `compress` are new. |

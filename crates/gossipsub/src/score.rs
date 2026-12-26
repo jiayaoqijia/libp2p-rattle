@@ -1,6 +1,7 @@
 // What a peer did in each topic, and what that is worth.
 
 use crate::config::{ScoreConfig, TopicConfig};
+use crate::timing::Lateness;
 
 /// A peer's counters for one topic.
 #[derive(Clone, Copy)]
@@ -15,6 +16,8 @@ pub struct Counters {
     pub delivered: f64,
     pub failed: f64,
     pub invalid: f64,
+    /// How late it has messages while it is in the mesh, which isn't part of the score.
+    pub lateness: Lateness,
 }
 
 fn at_most(value: f64, limit: f64) -> f64 {
@@ -45,6 +48,7 @@ impl Counters {
             delivered: 0.0,
             failed: 0.0,
             invalid: 0.0,
+            lateness: Lateness::new(),
         }
     }
 

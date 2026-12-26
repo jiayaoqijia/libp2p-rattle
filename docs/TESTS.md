@@ -1,13 +1,15 @@
 # Tests
 
 What was run, what came out, and how to repeat it. What is proved is in
-[SOUNDNESS.md](../SOUNDNESS.md), and not here. The numbers are of 21 December 2026.
+[SOUNDNESS.md](../SOUNDNESS.md), and not here. The numbers are of 21 December 2026,
+and those of `gossipsub` and of the broken code of 26 December.
 
 | What | Result |
 |---|---|
-| [Cargo's tests](#cargos-tests) | 92 of 92 pass |
+| [Cargo's tests](#cargos-tests) | 97 of 97 pass |
 | [Vectors with the proved program](#vectors-with-the-proved-program) | 3 of 3 pass |
-| [Broken code](#broken-code) | 42 of 42 faults refused, 4 of 4 harmless changes accepted |
+| [Swapped peers](#swapped-peers) | Messages come 6 to 7 % sooner in a simulated network |
+| [Broken code](#broken-code) | 44 of 44 faults refused, 4 of 4 harmless changes accepted |
 | [Hostile connections](#hostile-connections) | 5000, and the program goes on |
 | [A private network](#a-private-network) | Blocks from Lighthouse, Prysm and Teku over yamux, and from Nimbus and Lodestar over mplex |
 
@@ -22,7 +24,7 @@ They run on any system. In these builds the cipher is a stand-in without a proof
 
 | Crate | Tests | Among them |
 |---|---|---|
-| `gossipsub` | 15 | A network of nodes in memory, scores, floods, broken promises, grafts during a backoff |
+| `gossipsub` | 20 | Networks of nodes in memory, scores, floods, broken promises, grafts during a backoff, slow peers |
 | `mplex` | 10 | The specification's bytes, the same number on both sides, limits, resets, broken rules, streams and nonsense at random |
 | `p2p_connection` | 10 | Both multiplexers, a side with only mplex that dials or listens, and one that refuses yamux and sees each byte that is sent. 2000 conversations with a peer that has a good key and sends nonsense inside of the encryption. |
 | `p2p_address` | 9 | The keys and ids of libp2p's specification, a signature with the nonce of RFC 6979 |
@@ -42,13 +44,32 @@ bazel build //... && bazel-bin/tests/vectors/vectors
 The program that Rattle builds checks the vector of RFC 8439, also with each byte of the
 sealed text changed, and two whole conversations in Noise, message by message.
 
+## Swapped peers
+
+```sh
+cargo test --release -p gossipsub -- --nocapture a_network_in_which
+```
+
+Three networks of 80 nodes each, in four regions that are 8 to 110 ms apart. A node takes 4 to
+23 ms to check a message, and one of ten nodes takes 150 to 299 ms. These are the mean times
+until a message is with the nodes that check quickly, in the second half of 16 minutes:
+
+| Who swaps slow peers | Those who do | The others |
+|---|---|---|
+| Every eighth node | 79.5 ms, against 84.4 without | 80.4 ms, against 83.0 |
+| All nodes | 77.1 ms, against 83.1 without | |
+
+Every node still gets every message. A simulation says little about real networks, which is
+why [eth-cl-rattle](https://github.com/alt-research/eth-cl-rattle/blob/main/docs/TESTS.md)
+measured it on one.
+
 ## Broken code
 
 ```sh
 tools/break_proofs.py ../broken
 ```
 
-It changes the code in 42 ways that could make it panic or never end, one at a time: a bound
+It changes the code in 44 ways that could make it panic or never end, one at a time: a bound
 that is off by one, a check that is gone, a loop that doesn't move on. Each one leaves a goal
 open. Four changes that look alike but are harmless are accepted. It took less than 4 minutes on
 32 cores. This says that the proofs watch these places. It says nothing about faults that

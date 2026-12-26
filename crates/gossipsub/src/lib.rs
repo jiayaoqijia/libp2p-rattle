@@ -6,6 +6,7 @@ mod random;
 mod records;
 mod router;
 mod score;
+mod timing;
 
 pub use config::{Clock, Config, ScoreConfig, TopicConfig, decay};
 pub use peer::Version;

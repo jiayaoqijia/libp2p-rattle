@@ -38,6 +38,11 @@ pub struct Config {
     /// Every so many heartbeats, a mesh of bad peers gets so many better ones.
     pub opportunistic_ticks: u64,
     pub opportunistic_peers: usize,
+    /// Every so many heartbeats, a mesh whose messages are timed can swap its slowest peer
+    /// for another one. With 0 it never does.
+    pub swap_ticks: u64,
+    /// By how many milliseconds a peer has to be slower than the fastest one for that.
+    pub swap_gap: f64,
     /// From this size on, peers hear that a message needn't be sent again.
     pub idontwant_size: usize,
     /// Whether this side's own messages go to all good peers, and not just to the mesh.
@@ -83,6 +88,8 @@ pub struct ScoreConfig {
 #[derive(Clone, Copy)]
 pub struct TopicConfig {
     pub weight: f64,
+    /// Whether messages are waited for, so that slow peers of the mesh are swapped.
+    pub is_timed: bool,
     /// For the time in the mesh, in units of `mesh_quantum`.
     pub mesh_weight: f64,
     pub mesh_quantum: u64,
@@ -209,6 +216,7 @@ impl TopicConfig {
         let first_cap = limit(first_decay, 2.0 * rate / 8.0);
         TopicConfig {
             weight,
+            is_timed: false,
             mesh_weight: 10.0 / mesh_cap,
             mesh_quantum: clock.slot,
             mesh_cap,
@@ -230,13 +238,21 @@ impl TopicConfig {
 
     /// The numbers for blocks, of which there is one in each slot.
     pub fn beacon_block(clock: &Clock) -> TopicConfig {
-        TopicConfig::ethereum(clock, 0.5, 1.0, 20.0)
+        TopicConfig::ethereum(clock, 0.5, 1.0, 20.0).timed()
+    }
+
+    /// The same numbers for a topic whose messages are waited for.
+    pub fn timed(self) -> TopicConfig {
+        let mut config = self;
+        config.is_timed = true;
+        config
     }
 
     /// A topic that has no influence on scores.
     pub fn neutral() -> TopicConfig {
         TopicConfig {
             weight: 0.0,
+            is_timed: false,
             mesh_weight: 0.0,
             mesh_quantum: 1000,
             mesh_cap: 0.0,
@@ -282,6 +298,9 @@ impl Config {
             iwant_followup: 3000,
             opportunistic_ticks: 60,
             opportunistic_peers: 2,
+            // About a minute, as long as a peer stays away that was pruned.
+            swap_ticks: 86,
+            swap_gap: 40.0,
             idontwant_size: 1000,
             flood_publish: false,
             // `MAX_PAYLOAD_SIZE` of 10 MiB, as snappy may make it larger, and 1024 more.

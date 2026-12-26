@@ -9,6 +9,7 @@ use crate::peer::{Peer, Version};
 use crate::random::Random;
 use crate::records::{MessageId, Record, Records, Verdict};
 use crate::score::{shrink, surplus};
+use crate::timing::Timing;
 use p2p_address::PeerId;
 use p2p_wire::{BadMessage, Field, next_field};
 
@@ -41,6 +42,13 @@ const LONGEST_BACKOFF: u64 = 86_400_000;
 /// How many messages wait at most for a peer that has promised them.
 const MOST_PROMISES: usize = 4096;
 
+/// A peer that isn't in the mesh has to be so much faster than the one that leaves, in
+/// milliseconds, unless this side doesn't know it yet.
+const GAIN: f64 = 20.0;
+
+/// A peer that is known to be less late than this is worth being asked back.
+const FAST: f64 = 60.0;
+
 struct Topic {
     name: Vec<u8>,
     config: TopicConfig,
@@ -63,11 +71,14 @@ pub struct Gossipsub {
     records: Records,
     /// Who has promised which message until when.
     promises: Vec<(u64, MessageId, u64)>,
+    timing: Timing,
     events: Vec<Event>,
     /// How many connections and heartbeats there were.
     connections: u64,
     beat: u64,
     decayed: u64,
+    /// How many peers were picked for meshes whose messages are timed.
+    picks: u64,
 }
 
 /// The list without one number.
@@ -132,10 +143,12 @@ impl Gossipsub {
             peers: Vec::new(),
             records: Records::new(seed),
             promises: Vec::new(),
+            timing: Timing::new(),
             events: Vec::new(),
             connections: 0,
             beat: 0,
             decayed: now,
+            picks: 0,
         }
     }
 
@@ -735,6 +748,7 @@ impl Gossipsub {
         let id = rules.message_id(name, data);
         self.keep_promise(&id);
         if self.records.has(&id) {
+            self.timing.has(&id, number, now);
             self.receive_copy(&id, number, now);
             return Ok(());
         }
@@ -752,6 +766,9 @@ impl Gossipsub {
             senders: vec![number],
             asked: Vec::new(),
         });
+        if self.is_timed(place) {
+            self.start_timing(place, &id, number, now);
+        }
         if data.len() >= self.config.idontwant_size {
             self.refuse_copies(place, &id, number);
         }
@@ -908,6 +925,9 @@ impl Gossipsub {
                 Field::Bytes(5, bytes) => {
                     let beat = self.beat;
                     let ids = read_ids(bytes, 1, self.config.most_ihave_ids)?;
+                    for id in &ids {
+                        self.timing.has(id, number, now);
+                    }
                     if let Some(peer) = self.numbered(number) {
                         for id in &ids {
                             peer.unwants(beat, id);
@@ -1073,6 +1093,7 @@ impl Gossipsub {
             self.decayed = now;
             self.decay(now);
         }
+        self.settle(now);
         for topic in 0..self.topics.len() {
             let (joined, sends) = match self.topics.get_mut(topic) {
                 Some(topic) => {
@@ -1090,6 +1111,9 @@ impl Gossipsub {
                 None => (false, false),
             };
             if joined {
+                if self.is_time_to_swap(topic) {
+                    self.swap_slowest(topic, now);
+                }
                 self.tend_mesh(topic, now);
             }
             if joined || sends {
@@ -1145,6 +1169,160 @@ impl Gossipsub {
         }
     }
 
+    // Slow peers.
+
+    fn is_timed(&self, topic: usize) -> bool {
+        match self.topics.get(topic) {
+            Some(topic) => topic.config.is_timed && self.config.swap_ticks > 0,
+            None => false,
+        }
+    }
+
+    /// Times a new message. Some of the mesh may have said already that they have it.
+    fn start_timing(&mut self, topic: usize, id: &MessageId, from: u64, now: u64) {
+        let mut had = vec![from];
+        for peer in &self.peers {
+            if self.is_in_mesh(topic, peer.number) && peer.number != from && peer.has_unwanted(id) {
+                had.push(peer.number);
+            }
+        }
+        self.timing.start(id, topic, now, &had);
+    }
+
+    /// Notes how late the peers of the meshes had the last messages. Only good messages
+    /// count, or a peer could make the others look slow with some that nobody else has.
+    fn settle(&mut self, now: u64) {
+        for timed in self.timing.take_settled(now) {
+            let is_good = match self.records.get(&timed.id) {
+                Some(record) => record.verdict == Some(Verdict::Accept),
+                None => false,
+            };
+            let mesh = match self.topics.get(timed.topic) {
+                Some(topic) if is_good => topic.mesh.clone(),
+                _ => continue,
+            };
+            for number in mesh {
+                if let Some(peer) = self.numbered(number) {
+                    let counters = peer.counters(timed.topic);
+                    match counters.meshed {
+                        Some(joined) if joined < timed.since => {
+                            counters.lateness.add(timed.lateness(number));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// How late a peer has a topic's messages, if enough of them are known.
+    fn lateness(&self, topic: usize, number: u64) -> Option<f64> {
+        for peer in &self.peers {
+            if peer.number == number {
+                for counters in &peer.counters {
+                    if counters.topic == topic {
+                        return counters.lateness.mean();
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Not all topics swap at the same time.
+    fn is_time_to_swap(&self, topic: usize) -> bool {
+        let turn = self.beat.saturating_add((topic as u64).saturating_mul(7));
+        self.is_timed(topic) && turn.checked_rem(self.config.swap_ticks) == Some(0)
+    }
+
+    /// Swaps the slowest peer of a mesh for another one if it is much slower than the
+    /// fastest. A small mesh gets another peer without losing one.
+    fn swap_slowest(&mut self, topic: usize, now: u64) {
+        let config = self.config;
+        let mesh = self.ranked(topic, now);
+        let mut dialed = 0usize;
+        for (_, _, is_dialed) in &mesh {
+            dialed = dialed.saturating_add(*is_dialed as usize);
+        }
+        let mut fastest: Option<f64> = None;
+        let mut slowest: Option<(u64, f64)> = None;
+        for (number, _, is_dialed) in &mesh {
+            let Some(late) = self.lateness(topic, *number) else {
+                continue;
+            };
+            fastest = match fastest {
+                Some(other) if other <= late => Some(other),
+                _ => Some(late),
+            };
+            // Peers that all came by themselves could be one attacker.
+            if *is_dialed && dialed <= config.degree_out {
+                continue;
+            }
+            slowest = match slowest {
+                Some((other, most)) if most >= late => Some((other, most)),
+                _ => Some((*number, late)),
+            };
+        }
+        let (Some(fastest), Some((number, late))) = (fastest, slowest) else {
+            return;
+        };
+        let is_slow = late > fastest + config.swap_gap;
+        if !is_slow && mesh.len() >= config.degree {
+            return;
+        }
+        let mut candidates = Vec::new();
+        for (other, _) in self.candidates(topic, now) {
+            match self.lateness(topic, other) {
+                Some(known) if known + GAIN >= late => {}
+                _ => candidates.push(other),
+            }
+        }
+        let chosen = self.pick(topic, candidates, 1);
+        let Some(other) = chosen.first() else {
+            return;
+        };
+        if is_slow && mesh.len() >= config.degree_low {
+            self.prune(topic, number, config.prune_backoff, now);
+        }
+        self.graft(topic, *other, now);
+    }
+
+    /// Picks new peers for a mesh by chance. If its messages are timed, every other one is
+    /// the fastest that is known. The rest still come by chance, so that this side gets to
+    /// know more of them, and nobody can fill a mesh by being fast.
+    fn pick(&mut self, topic: usize, candidates: Vec<u64>, count: usize) -> Vec<u64> {
+        if !self.is_timed(topic) {
+            return self.random.choose(candidates, count);
+        }
+        let mut left = candidates;
+        let mut out = Vec::new();
+        for _ in 0..count {
+            self.picks = self.picks.wrapping_add(1);
+            let mut best: Option<(u64, f64)> = None;
+            if self.picks & 1 == 0 {
+                for number in &left {
+                    if let Some(late) = self.lateness(topic, *number) {
+                        best = match best {
+                            Some((other, least)) if least <= late => Some((other, least)),
+                            _ if late < FAST => Some((*number, late)),
+                            _ => best,
+                        };
+                    }
+                }
+            }
+            let number = match best {
+                Some((number, _)) => number,
+                None => match self.random.choose(left.clone(), 1).first() {
+                    Some(number) => *number,
+                    None => break,
+                },
+            };
+            left = without(&left, number);
+            out.push(number);
+        }
+        out
+    }
+
     /// The peers in a mesh with their scores, the best first.
     fn ranked(&self, topic: usize, now: u64) -> Vec<(u64, f64, bool)> {
         let mut out: Vec<(u64, f64, bool)> = Vec::new();
@@ -1179,10 +1357,8 @@ impl Gossipsub {
         let mut size = mesh.len();
         if size < config.degree_low {
             let candidates = Gossipsub::numbers(&self.candidates(topic, now));
-            for number in self
-                .random
-                .choose(candidates, config.degree.saturating_sub(size))
-            {
+            let missing = config.degree.saturating_sub(size);
+            for number in self.pick(topic, candidates, missing) {
                 self.graft(topic, number, now);
             }
         }

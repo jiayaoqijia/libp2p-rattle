@@ -83,6 +83,18 @@ specifications. The numbers behind the names are the commits that were read.
 - **Peers that we dialed have reserved places** (`degree_out`), and every minute the mesh
   gets better peers if its median score is low, both from gossipsub 1.1. An attacker who
   dials us many times can't fill the mesh alone.
+- **Slow peers are swapped.** A mesh is chosen by chance, and in the other libraries only
+  its score changes it. So a peer that is always late, or that never sends anything, can keep
+  its place for hours. For topics with `is_timed`, this side notes how much later than the
+  first copy each peer of the mesh had a message, whether it sent it or said that it wants
+  none. About once a minute, the slowest is swapped if it is 40 ms slower on average than the
+  fastest. Every other new peer is the fastest that is known, and the rest come by chance.
+  The idea is that of [Perigee](https://arxiv.org/abs/2006.14186), and a post on
+  [ethresear.ch](https://ethresear.ch/t/selecting-optimal-outbound-neighbors-soon-for-fast-bandwidth-efficient-propagation-in-p2p-networks/23358)
+  brought us to it. Three things keep it from being misused: only messages that were accepted
+  count, peers by chance keep half of the new places, and `degree_out` holds for swaps too.
+  A peer that says that it has messages, and never sends any, still looks fast. Counting
+  such words less changed nothing in our simulations.
 - **No flood publishing.** Lighthouse turns it off too. Own messages go to the mesh, and
   IDONTWANT and gossip do the rest.
 

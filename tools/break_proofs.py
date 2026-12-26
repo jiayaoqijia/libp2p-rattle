@@ -92,6 +92,10 @@ FAULTS = [
         ("seconds.saturating_mul(1000)", "(seconds * 1000)")]),
     ("gossipsub", "router.rs", "an index into an empty list", [
         ("if let Some((_, median, _)) = mesh.get(mesh.len() / 2) {", "if let (_, median, _) = &mesh[mesh.len() / 2] {")]),
+    ("gossipsub", "router.rs", "a division by zero", [
+        ("turn.checked_rem(self.config.swap_ticks) == Some(0)", "turn % self.config.swap_ticks == 0")]),
+    ("gossipsub", "timing.rs", "an underflow", [
+        ("timed.had.push((number, now.saturating_sub(timed.since)));", "timed.had.push((number, now - timed.since));")]),
     ("p2p_connection", "connection.rs", "an underflow", [
         ("data.len().saturating_sub(rest.len())", "(data.len() - rest.len())")]),
     ("p2p_connection", "connection.rs", "an index past the end", [

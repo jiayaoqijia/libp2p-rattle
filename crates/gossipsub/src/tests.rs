@@ -629,6 +629,179 @@ fn messages_are_forgotten() {
     assert_eq!(messages(&mut node).len(), 4096);
 }
 
+/// Lets heartbeats pass from number `from` on. With every tenth comes a message, which each
+/// peer of the mesh has as late as `late` says, or never says that it has.
+fn beats(
+    node: &mut Gossipsub,
+    from: u64,
+    count: u64,
+    verdict: Verdict,
+    late: impl Fn(usize) -> Option<u64>,
+) {
+    for beat in from..from + count {
+        let now = beat * 700;
+        if beat % 10 == 0 {
+            let mut data = [3; 1500];
+            data[..8].copy_from_slice(&beat.to_le_bytes());
+            let id = Simple.message_id(TOPIC, &data);
+            let mesh = node.mesh(TOPIC);
+            let mut order: Vec<(u64, usize)> = Vec::new();
+            for i in (0..40).filter(|i| mesh.contains(&peer(*i))) {
+                order.extend(late(i).map(|late| (late, i)));
+            }
+            order.sort_unstable();
+            for (place, (late, i)) in order.into_iter().enumerate() {
+                // Some send it, and the others only say that they have it.
+                let rpc = match (place + i) % 2 {
+                    1 if place > 0 => with_ids(5, &[&id]),
+                    _ => message(&data),
+                };
+                node.receive(&peer(i), &rpc, &Simple, now + late).unwrap();
+                for id in messages(node) {
+                    node.report(&id, verdict, now + late);
+                }
+            }
+        }
+        node.heartbeat(now + 699);
+    }
+}
+
+fn in_mesh(node: &Gossipsub, numbers: std::ops::Range<usize>) -> usize {
+    let mesh = node.mesh(TOPIC);
+    numbers.filter(|i| mesh.contains(&peer(*i))).count()
+}
+
+/// The first eight peers are fast, the next eight are slow, and eight never say anything.
+fn three_kinds(i: usize) -> Option<u64> {
+    match i {
+        0..8 => Some(i as u64),
+        8..16 => Some(200 + i as u64),
+        _ => None,
+    }
+}
+
+#[test]
+fn slow_peers_are_swapped() {
+    let mut node = node_with(24);
+    beats(&mut node, 0, 80, Verdict::Accept, three_kinds);
+    let before = in_mesh(&node, 0..8);
+    assert!(before < 5 && node.mesh(TOPIC).len() == 8, "{before}");
+    beats(&mut node, 80, 86 * 40, Verdict::Accept, three_kinds);
+    // At any time one of them may be there on trial.
+    let after = in_mesh(&node, 0..8);
+    assert!(after >= 7 && node.mesh(TOPIC).len() >= 8, "{after}");
+}
+
+/// Nothing changes if peers are equally fast, if swapping is off, if nobody waits for the
+/// topic's messages, or if the messages are bad or say nothing.
+#[test]
+fn peers_that_keep_their_place() {
+    let even = |i: usize| Some(i as u64);
+    let mut off = config();
+    off.swap_ticks = 0;
+    let mut untimed = block_topic();
+    untimed.is_timed = false;
+    // A bad message costs nothing here, so that the score doesn't change the mesh.
+    let mut mild = block_topic();
+    mild.invalid_weight = 0.0;
+    type Late = fn(usize) -> Option<u64>;
+    let cases: [(Config, TopicConfig, Verdict, Late); 5] = [
+        (config(), block_topic(), Verdict::Accept, even),
+        (off, block_topic(), Verdict::Accept, three_kinds),
+        (config(), untimed, Verdict::Accept, three_kinds),
+        (config(), mild, Verdict::Reject, three_kinds),
+        (config(), block_topic(), Verdict::Ignore, three_kinds),
+    ];
+    for (place, (config, topic, verdict, late)) in cases.into_iter().enumerate() {
+        let mut node = Gossipsub::new(config, &[1; 32], 0);
+        node.subscribe(TOPIC, topic, 0);
+        for i in 0..24 {
+            node.connect(&peer(i), Version::V12, true, &[], 0);
+            node.receive(&peer(i), &subscription(true), &Simple, 0)
+                .unwrap();
+        }
+        beats(&mut node, 0, 1, verdict, late);
+        let before = node.mesh(TOPIC);
+        assert_eq!(before.len(), 8);
+        beats(&mut node, 1, 86 * 10, verdict, late);
+        assert!(node.mesh(TOPIC) == before, "case {place}");
+    }
+}
+
+/// Two slow peers stay, because this side has dialed nobody else.
+#[test]
+fn slow_peers_that_were_dialed() {
+    let mut node = router(5);
+    node.subscribe(TOPIC, block_topic(), 0);
+    for i in 0..24 {
+        node.connect(&peer(i), Version::V12, i / 2 == 5, &[], 0);
+        node.receive(&peer(i), &subscription(true), &Simple, 0)
+            .unwrap();
+    }
+    for part in 0..86 * 4 {
+        beats(&mut node, part * 10, 10, Verdict::Accept, three_kinds);
+        assert_eq!(in_mesh(&node, 10..12), 2);
+    }
+    assert!(in_mesh(&node, 0..8) >= 5);
+}
+
+/// A peer isn't late for a message that came before it was in the mesh.
+#[test]
+fn peers_that_have_just_joined() {
+    let mut node = node_with(24);
+    let even = |i: usize| Some(i as u64);
+    beats(&mut node, 0, 21, Verdict::Accept, even);
+    let new = (0..24).find(|i| in_mesh(&node, *i..*i + 1) == 0).unwrap();
+    node.receive(&peer(new), &graft(), &Simple, 14_699).unwrap();
+    assert_eq!(node.mesh(TOPIC).len(), 9);
+    // The first time that a peer can be swapped is after 86 heartbeats.
+    beats(&mut node, 21, 86, Verdict::Accept, even);
+    assert_eq!(
+        (in_mesh(&node, new..new + 1), node.mesh(TOPIC).len()),
+        (1, 9)
+    );
+}
+
+/// What was said before the message came counts, the first word of a peer counts, and there
+/// is a limit.
+#[test]
+fn how_late_a_message_is() {
+    use crate::timing::{LATEST, Lateness, SETTLED, Timing};
+    let mut timing = Timing::new();
+    timing.start(&[1; 20], 4, 1000, &[7, 8]);
+    timing.has(&[1; 20], 9, 1030);
+    timing.has(&[1; 20], 9, 1300);
+    timing.has(&[1; 20], 7, 1300);
+    timing.has(&[1; 20], 10, 1000 + LATEST + 1);
+    timing.has(&[2; 20], 11, 1000);
+    assert!(timing.take_settled(999 + SETTLED).is_empty());
+    let settled = timing.take_settled(1000 + SETTLED);
+    assert_eq!(
+        (settled.len(), settled[0].topic, settled[0].since),
+        (1, 4, 1000)
+    );
+    for (number, late) in [(7, 0), (8, 0), (9, 30), (10, LATEST), (11, LATEST)] {
+        assert_eq!(settled[0].lateness(number), late, "{number}");
+    }
+    assert!(timing.take_settled(u64::MAX).is_empty());
+    for i in 0..1000u32 {
+        let mut id = [0; 20];
+        id[..4].copy_from_slice(&i.to_le_bytes());
+        timing.start(&id, 0, 0, &[]);
+    }
+    assert_eq!(timing.take_settled(SETTLED).len(), 256);
+    let mut late = Lateness::new();
+    for i in 0..5 {
+        assert!(late.mean().is_none());
+        late.add(10 * i);
+    }
+    assert!((late.mean().unwrap() - 20.0).abs() < 1e-9);
+    for _ in 0..100 {
+        late.add(300);
+    }
+    assert!((late.mean().unwrap() - 300.0).abs() < 0.01);
+}
+
 struct Numbers(u64);
 
 impl Numbers {
@@ -713,6 +886,141 @@ fn a_network() {
         // No node sends a message to more than a full mesh.
         assert!(copies < published * NODES * 12);
     }
+}
+
+/// A network of nodes in four regions, in which some take long to check a message and every
+/// `share`th swaps slow peers. It gives how long messages take on average to the quick nodes
+/// that swap, or would, and to the others.
+fn times_in_a_network(seed: u64, share: usize, swaps: bool) -> [f64; 2] {
+    use std::collections::BTreeMap;
+    const NODES: usize = 80;
+    const BEATS: u64 = 86 * 16;
+    // From one region to another, in milliseconds.
+    const FAR: [[u64; 4]; 4] = [
+        [8, 45, 75, 110],
+        [45, 8, 32, 100],
+        [75, 32, 8, 65],
+        [110, 100, 65, 12],
+    ];
+    let mut numbers = Numbers(seed * 7919 + 13);
+    let mut nodes: Vec<Gossipsub> = Vec::new();
+    let (mut region, mut own) = (Vec::new(), Vec::new());
+    for i in 0..NODES {
+        region.push([0, 0, 0, 0, 1, 1, 1, 2, 2, 3][numbers.below(10)]);
+        own.push(match numbers.below(10) {
+            0 => 150 + numbers.below(150) as u64,
+            _ => 4 + numbers.below(20) as u64,
+        });
+        let mut config = config();
+        if !swaps || i % share > 0 {
+            config.swap_ticks = 0;
+        }
+        nodes.push(Gossipsub::new(
+            config,
+            &[(80 * seed as usize + i) as u8; 32],
+            0,
+        ));
+        nodes[i].subscribe(TOPIC, block_topic(), 0);
+    }
+    for i in 0..NODES {
+        for _ in 0..20 {
+            let other = numbers.below(NODES);
+            if other != i && nodes[i].score(&peer(other), 0).is_none() {
+                nodes[i].connect(&peer(other), Version::V12, true, &[], 0);
+                nodes[other].connect(&peer(i), Version::V12, false, &[], 0);
+            }
+        }
+    }
+    let places: BTreeMap<Vec<u8>, usize> = (0..NODES)
+        .map(|i| (peer(i).as_bytes().to_vec(), i))
+        .collect();
+    enum Then {
+        Hears(usize, Vec<u8>),
+        Accepts(MessageId),
+    }
+    // What happens when and to whom, in the order in which it was caused.
+    let mut later: BTreeMap<(u64, u64), (usize, Then)> = BTreeMap::new();
+    let mut published: BTreeMap<MessageId, u64> = BTreeMap::new();
+    let (mut caused, mut got) = (0, 0);
+    let mut sums = [(0, 0); 2];
+    for beat in 0..BEATS {
+        let now = beat * 700;
+        if beat % 5 == 2 {
+            let from = numbers.below(NODES);
+            let mut data = [seed as u8; 1500];
+            data[..8].copy_from_slice(&beat.to_le_bytes());
+            let id = Simple.message_id(TOPIC, &data);
+            assert!(nodes[from].publish(TOPIC, &data, &id, now));
+            published.insert(id, now);
+        }
+        let mut time = now;
+        let mut speakers: Vec<usize> = (0..NODES).collect();
+        loop {
+            for i in std::mem::take(&mut speakers) {
+                for (to, rpc) in nodes[i].take_rpcs() {
+                    let to = places[to.as_bytes()];
+                    caused += 1;
+                    let at = time + FAR[region[i]][region[to]];
+                    later.insert((at, caused), (to, Then::Hears(i, rpc)));
+                }
+            }
+            match later.first_key_value() {
+                Some((key, _)) if key.0 < now + 700 => {}
+                _ => break,
+            }
+            let ((at, _), (i, then)) = later.pop_first().unwrap();
+            time = at;
+            speakers.push(i);
+            match then {
+                Then::Accepts(id) => nodes[i].report(&id, Verdict::Accept, time),
+                Then::Hears(from, rpc) => {
+                    nodes[i].receive(&peer(from), &rpc, &Simple, time).unwrap();
+                }
+            }
+            for id in messages(&mut nodes[i]) {
+                got += 1;
+                caused += 1;
+                later.insert((time + own[i], caused), (i, Then::Accepts(id)));
+                // The second half shows what the swaps have changed.
+                if beat > BEATS / 2 && own[i] < 100 {
+                    let sum = &mut sums[usize::from(i % share > 0)];
+                    *sum = (sum.0 + time - published[&id], sum.1 + 1);
+                }
+            }
+        }
+        for node in nodes.iter_mut() {
+            node.heartbeat(now + 699);
+        }
+    }
+    assert_eq!(got, published.len() * (NODES - 1));
+    for node in &nodes {
+        // Others may have joined since the last heartbeat.
+        assert!((5..=16).contains(&node.mesh(TOPIC).len()));
+    }
+    sums.map(|(sum, count)| sum as f64 / f64::max(count as f64, 1.0))
+}
+
+/// Swapping slow peers brings messages sooner to a few nodes that do it, costs the others
+/// next to nothing, and helps all if all do it.
+#[test]
+fn a_network_in_which_slow_peers_are_swapped() {
+    // The means of three networks.
+    let means = |share: usize, swaps: bool| {
+        let runs = [1, 2, 3]
+            .map(|seed| std::thread::spawn(move || times_in_a_network(seed, share, swaps)));
+        let mut means = [0.0; 2];
+        for run in runs {
+            for (mean, time) in means.iter_mut().zip(run.join().unwrap()) {
+                *mean += time / 3.0;
+            }
+        }
+        println!("every {share}. node, {swaps}: {means:.1?} ms");
+        means
+    };
+    let (none, few) = (means(8, false), means(8, true));
+    assert!(few[0] < 0.96 * none[0] && few[1] < 1.02 * none[1]);
+    let (none, all) = (means(1, false), means(1, true));
+    assert!(all[0] < 0.96 * none[0]);
 }
 
 /// RPCs at random, some with real parts, never do harm.

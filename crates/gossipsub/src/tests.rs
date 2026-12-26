@@ -738,9 +738,28 @@ fn slow_peers_that_were_dialed() {
         node.receive(&peer(i), &subscription(true), &Simple, 0)
             .unwrap();
     }
-    beats(&mut node, 0, 86 * 40, Verdict::Accept, three_kinds);
-    assert_eq!(in_mesh(&node, 10..12), 2);
+    for part in 0..86 * 4 {
+        beats(&mut node, part * 10, 10, Verdict::Accept, three_kinds);
+        assert_eq!(in_mesh(&node, 10..12), 2);
+    }
     assert!(in_mesh(&node, 0..8) >= 5);
+}
+
+/// A peer isn't late for a message that came before it was in the mesh.
+#[test]
+fn peers_that_have_just_joined() {
+    let mut node = node_with(24);
+    let even = |i: usize| Some(i as u64);
+    beats(&mut node, 0, 21, Verdict::Accept, even);
+    let new = (0..24).find(|i| in_mesh(&node, *i..*i + 1) == 0).unwrap();
+    node.receive(&peer(new), &graft(), &Simple, 14_699).unwrap();
+    assert_eq!(node.mesh(TOPIC).len(), 9);
+    // The first time that a peer can be swapped is after 86 heartbeats.
+    beats(&mut node, 21, 86, Verdict::Accept, even);
+    assert_eq!(
+        (in_mesh(&node, new..new + 1), node.mesh(TOPIC).len()),
+        (1, 9)
+    );
 }
 
 /// What was said before the message came counts, the first word of a peer counts, and there

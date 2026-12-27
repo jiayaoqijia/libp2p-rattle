@@ -349,6 +349,25 @@ fn announcements() {
     assert_eq!(count, 5000);
 }
 
+/// A peer's promise doesn't count against it if this side publishes the message meanwhile, as a
+/// node does that has put a column together itself.
+#[test]
+fn a_promise_of_what_this_side_publishes() {
+    let mut node = node_with(1);
+    node.take_rpcs();
+    let id = peer(0);
+    for i in 0..20u8 {
+        let now = 5000 + 4000 * i as u64;
+        let ihave = named(1, &[&[100 + i; 20]]);
+        node.receive(&id, &ihave, &Simple, now).unwrap();
+        assert!(node.publish(TOPIC, &[100 + i; 30], &[100 + i; 20], now));
+        node.receive(&id, &message(&[100 + i; 30]), &Simple, now + 10)
+            .unwrap();
+        node.heartbeat(now + 3500);
+    }
+    assert!(node.score(&id, 90_000) >= Some(0.0));
+}
+
 #[test]
 fn grafts_and_prunes() {
     let mut node = node_with(1);

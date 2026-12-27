@@ -666,6 +666,8 @@ impl Gossipsub {
         let Some(place) = self.topic_or_new(name) else {
             return false;
         };
+        // What a peer has promised of it will be a copy, and so would keep no promise.
+        self.keep_promise(id);
         self.records.add(Record {
             id: *id,
             topic: place,

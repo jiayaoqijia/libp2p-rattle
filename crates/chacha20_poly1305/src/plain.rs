@@ -202,7 +202,13 @@ pub fn ChaCha20_Poly1305_open(
     if text.len() > CHACHA20_POLY1305_MAX {
         return Err(CHACHA20_POLY1305_ERROR::Length);
     }
-    if mac(key, iv, aad, text) != *tag {
+    // All bytes are compared, so that the time doesn't tell how many were right.
+    let right = mac(key, iv, aad, text);
+    let mut differ = 0;
+    for i in 0..16 {
+        differ |= right[i] ^ tag[i];
+    }
+    if std::hint::black_box(differ) != 0 {
         return Err(CHACHA20_POLY1305_ERROR::Tag);
     }
     encrypt(key, iv, text);
@@ -234,12 +240,20 @@ mod tests {
         let tag = ChaCha20_Poly1305_seal(&key, &iv, &aad, &mut text).unwrap();
         assert_eq!(tag.to_vec(), bytes("1ae10b594f09e26a7e902ecbd0600691"));
         assert_eq!(text[..16], bytes("d31a8d34648e60db7b86afbc53ef7ec2")[..]);
-        let mut wrong = tag;
-        wrong[0] ^= 1;
         let sealed = text.clone();
-        let refused = ChaCha20_Poly1305_open(&key, &iv, &aad, &mut text, &wrong);
-        assert_eq!(refused, Err(CHACHA20_POLY1305_ERROR::Tag));
-        assert_eq!(text, sealed);
+        let mut refuse = |wrong: [u8; 16]| {
+            let refused = ChaCha20_Poly1305_open(&key, &iv, &aad, &mut text, &wrong);
+            assert_eq!(refused, Err(CHACHA20_POLY1305_ERROR::Tag));
+            assert_eq!(text, sealed);
+        };
+        for bit in 0..128 {
+            let mut wrong = tag;
+            wrong[bit / 8] ^= 1 << (bit % 8);
+            refuse(wrong);
+            // Two bytes that differ in the same way don't cancel out.
+            wrong[(bit / 8 + 1) % 16] ^= 1 << (bit % 8);
+            refuse(wrong);
+        }
         ChaCha20_Poly1305_open(&key, &iv, &aad, &mut text, &tag).unwrap();
         assert_eq!(text, message);
     }

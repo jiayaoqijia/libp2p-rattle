@@ -2,14 +2,14 @@
 
 What was run, what came out, and how to repeat it. What is proved is in
 [SOUNDNESS.md](../SOUNDNESS.md), and not here. The numbers are of 21 December 2026,
-and those of `gossipsub` and of the broken code of 26 December.
+and those of `gossipsub` and of the broken code of 27 December.
 
 | What | Result |
 |---|---|
-| [Cargo's tests](#cargos-tests) | 98 of 98 pass |
+| [Cargo's tests](#cargos-tests) | 101 of 101 pass |
 | [Vectors with the proved program](#vectors-with-the-proved-program) | 3 of 3 pass |
 | [Swapped peers](#swapped-peers) | Messages come 6 to 7 % sooner in a simulated network |
-| [Broken code](#broken-code) | 44 of 44 faults refused, 4 of 4 harmless changes accepted |
+| [Broken code](#broken-code) | 45 of 45 faults refused, 4 of 4 harmless changes accepted |
 | [Hostile connections](#hostile-connections) | 5000, and the program goes on |
 | [A private network](#a-private-network) | Blocks from Lighthouse, Prysm and Teku over yamux, and from Nimbus and Lodestar over mplex |
 
@@ -24,7 +24,7 @@ They run on any system. In these builds the cipher is a stand-in without a proof
 
 | Crate | Tests | Among them |
 |---|---|---|
-| `gossipsub` | 21 | Networks of nodes in memory, scores, floods, broken promises, grafts during a backoff, slow peers |
+| `gossipsub` | 24 | Networks of nodes in memory, scores, floods, broken promises, grafts during a backoff, slow peers |
 | `mplex` | 10 | The specification's bytes, the same number on both sides, limits, resets, broken rules, streams and nonsense at random |
 | `p2p_connection` | 10 | Both multiplexers, a side with only mplex that dials or listens, and one that refuses yamux and sees each byte that is sent. 2000 conversations with a peer that has a good key and sends nonsense inside of the encryption. |
 | `p2p_address` | 9 | The keys and ids of libp2p's specification, a signature with the nonce of RFC 6979 |
@@ -69,7 +69,7 @@ measured it on one.
 tools/break_proofs.py ../broken
 ```
 
-It changes the code in 44 ways that could make it panic or never end, one at a time: a bound
+It changes the code in 45 ways that could make it panic or never end, one at a time: a bound
 that is off by one, a check that is gone, a loop that doesn't move on. Each one leaves a goal
 open. Four changes that look alike but are harmless are accepted. It took less than 4 minutes on
 32 cores. This says that the proofs watch these places. It says nothing about faults that

@@ -95,6 +95,11 @@ impl Peer {
         }
     }
 
+    /// How many more messages the peer can refuse.
+    pub fn unwanted_room(&self) -> usize {
+        MOST_UNWANTED.saturating_sub(self.unwanted.len())
+    }
+
     pub fn has_unwanted(&self, id: &MessageId) -> bool {
         for (_, unwanted) in &self.unwanted {
             if unwanted == id {

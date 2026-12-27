@@ -349,6 +349,25 @@ fn announcements() {
     assert_eq!(count, 5000);
 }
 
+/// A peer's promise doesn't count against it if this side publishes the message meanwhile, as a
+/// node does that has put a column together itself.
+#[test]
+fn a_promise_of_what_this_side_publishes() {
+    let mut node = node_with(1);
+    node.take_rpcs();
+    let id = peer(0);
+    for i in 0..20u8 {
+        let now = 5000 + 4000 * i as u64;
+        let ihave = named(1, &[&[100 + i; 20]]);
+        node.receive(&id, &ihave, &Simple, now).unwrap();
+        assert!(node.publish(TOPIC, &[100 + i; 30], &[100 + i; 20], now));
+        node.receive(&id, &message(&[100 + i; 30]), &Simple, now + 10)
+            .unwrap();
+        node.heartbeat(now + 3500);
+    }
+    assert!(node.score(&id, 90_000) >= Some(0.0));
+}
+
 #[test]
 fn grafts_and_prunes() {
     let mut node = node_with(1);
@@ -1062,4 +1081,99 @@ fn noise_as_input() {
             }
         }
     }
+}
+
+/// A network in which every name is a topic.
+struct Open;
+
+impl Rules for Open {
+    fn message_id(&self, topic: &[u8], data: &[u8]) -> MessageId {
+        Simple.message_id(topic, data)
+    }
+
+    fn is_topic(&self, _: &[u8]) -> bool {
+        true
+    }
+}
+
+/// Subscribes to topics, or ends that.
+fn follow(names: &[Vec<u8>], subscribes: bool) -> Vec<u8> {
+    let mut rpc = Vec::new();
+    for name in names {
+        let mut inner = Vec::new();
+        put_number(&mut inner, 1, subscribes as u64);
+        put_bytes(&mut inner, 2, name);
+        put_bytes(&mut rpc, 1, &inner);
+    }
+    rpc
+}
+
+/// Each fork brings some 200 new topics, and those of the fork before are left. They
+/// have to make room, or a node that runs long enough can't join the topics of a fork.
+#[test]
+fn old_topics_make_room() {
+    let mut node = router(1);
+    let id = peer(0);
+    node.connect(&id, Version::V12, true, &[], 0);
+    let mut now = 0;
+    for fork in 0..10u32 {
+        let mut names = Vec::new();
+        for i in 0..300u32 {
+            names.push(format!("/eth2/{fork:08x}/topic_{i:03}/ssz_snappy").into_bytes());
+        }
+        node.receive(&id, &follow(&names, true), &Open, now)
+            .unwrap();
+        assert!(node.subscribe(&names[0], block_topic(), now), "{fork}");
+        assert!(node.mesh(&names[0]) == [id]);
+        // A message, which is remembered for two epochs.
+        let mut inner = Vec::new();
+        put_bytes(&mut inner, 2, &[fork as u8; 30]);
+        put_bytes(&mut inner, 4, &names[0]);
+        let mut rpc = Vec::new();
+        put_bytes(&mut rpc, 2, &inner);
+        node.receive(&id, &rpc, &Open, now).unwrap();
+        for id in messages(&mut node) {
+            node.report(&id, Verdict::Accept, now);
+        }
+        // The fork is over for both.
+        node.unsubscribe(&names[0], now);
+        node.receive(&id, &follow(&names, false), &Open, now)
+            .unwrap();
+        for _ in 0..3 {
+            now += 400_000;
+            node.heartbeat(now);
+        }
+    }
+}
+
+/// A peer with a bad score is kept for a while after it leaves, but only so many are.
+#[test]
+fn few_bad_peers_are_kept() {
+    let mut node = node_with(0);
+    let mut inner = Vec::new();
+    put_bytes(&mut inner, 2, &[1; 30]);
+    put_bytes(&mut inner, 4, TOPIC);
+    put_bytes(&mut inner, 5, b"signature");
+    let mut signed = Vec::new();
+    put_bytes(&mut signed, 2, &inner);
+    // The first misbehaves, leaves and comes back with its score.
+    let first = peer(0);
+    node.connect(&first, Version::V12, false, &[], 0);
+    node.receive(&first, &signed, &Simple, 0).unwrap();
+    node.disconnect(&first, 0);
+    node.connect(&first, Version::V12, false, &[], 1);
+    assert!(node.score(&first, 1) < Some(0.0));
+    node.disconnect(&first, 1);
+    // A thousand others do the same later, and the first one is forgotten.
+    for p in 1..=1000 {
+        let id = peer(p);
+        node.connect(&id, Version::V12, false, &[], 2);
+        node.receive(&id, &signed, &Simple, 2).unwrap();
+        node.disconnect(&id, 2);
+    }
+    node.connect(&first, Version::V12, false, &[], 3);
+    assert!(node.score(&first, 3) >= Some(0.0));
+    // The last is still known.
+    node.connect(&peer(1000), Version::V12, false, &[], 3);
+    assert!(node.score(&peer(1000), 3) < Some(0.0));
 }

@@ -7,10 +7,11 @@
 use crate::config::{Config, TopicConfig};
 use crate::peer::{Peer, Version};
 use crate::random::Random;
-use crate::records::{MessageId, Record, Records, Verdict};
+use crate::records::{MessageId, Record, Records, Verdict, secret_key};
 use crate::score::{shrink, surplus};
 use crate::timing::Timing;
 use p2p_address::PeerId;
+use p2p_table::Table;
 use p2p_wire::{BadMessage, Field, next_field};
 
 /// What the network's rules decide.
@@ -42,6 +43,10 @@ const LONGEST_BACKOFF: u64 = 86_400_000;
 /// How many messages wait at most for a peer that has promised them.
 const MOST_PROMISES: usize = 4096;
 
+/// How many peers with a bad score are kept at most after they have left. New peer ids
+/// cost nothing, so more would only make each look-up slower.
+const MOST_RETAINED: usize = 1000;
+
 /// A peer that isn't in the mesh has to be so much faster than the one that leaves, in
 /// milliseconds, unless this side doesn't know it yet.
 const GAIN: f64 = 20.0;
@@ -61,12 +66,32 @@ struct Topic {
     /// Whom messages are sent to if this side isn't subscribed, and when it last was so.
     fanout: Vec<u64>,
     published: u64,
+    /// Whether nothing refers to the place any more, so that another topic can have it.
+    is_free: bool,
+}
+
+impl Topic {
+    fn new(name: &[u8]) -> Topic {
+        Topic {
+            name: name.to_vec(),
+            config: TopicConfig::neutral(),
+            joined: false,
+            mesh: Vec::new(),
+            backoff: Vec::new(),
+            fanout: Vec::new(),
+            published: 0,
+            is_free: false,
+        }
+    }
 }
 
 pub struct Gossipsub {
     config: Config,
     random: Random,
     topics: Vec<Topic>,
+    /// The places of the topics, by a secret hash of their names, which others choose.
+    names: Table<(u64, u64), usize>,
+    secret: [u8; 32],
     peers: Vec<Peer>,
     records: Records,
     /// Who has promised which message until when.
@@ -140,6 +165,8 @@ impl Gossipsub {
             config,
             random: Random::new(seed),
             topics: Vec::new(),
+            names: Table::new(),
+            secret: *seed,
             peers: Vec::new(),
             records: Records::new(seed),
             promises: Vec::new(),
@@ -193,34 +220,79 @@ impl Gossipsub {
     }
 
     fn topic(&self, name: &[u8]) -> Option<usize> {
-        let mut place = 0usize;
-        for topic in &self.topics {
-            if &topic.name[..] == name {
-                return Some(place);
-            }
-            place = place.saturating_add(1);
+        let place = *self.names.get(&secret_key(&self.secret, name))?;
+        match self.topics.get(place) {
+            Some(topic) if !topic.is_free && &topic.name[..] == name => Some(place),
+            _ => None,
         }
-        None
     }
 
-    /// The place of a topic, which is added if there is room.
+    /// The place of a topic, which is added if there is room. A place that was freed is
+    /// taken first.
     fn topic_or_new(&mut self, name: &[u8]) -> Option<usize> {
         if let Some(place) = self.topic(name) {
             return Some(place);
         }
+        let key = secret_key(&self.secret, name);
+        let mut place = 0usize;
+        for topic in self.topics.iter_mut() {
+            if topic.is_free {
+                *topic = Topic::new(name);
+                self.names.insert(key, place);
+                return Some(place);
+            }
+            place = place.saturating_add(1);
+        }
         if self.topics.len() >= self.config.most_topics {
             return None;
         }
-        self.topics.push(Topic {
-            name: name.to_vec(),
-            config: TopicConfig::neutral(),
-            joined: false,
-            mesh: Vec::new(),
-            backoff: Vec::new(),
-            fanout: Vec::new(),
-            published: 0,
-        });
-        Some(self.topics.len().saturating_sub(1))
+        self.topics.push(Topic::new(name));
+        let place = self.topics.len().saturating_sub(1);
+        self.names.insert(key, place);
+        Some(place)
+    }
+
+    /// Frees the places of the topics to which nothing refers any more: neither this side
+    /// nor a peer follows them, no message of theirs is remembered, and no peer has to
+    /// stay out of their mesh. The counters of their scores go with them. Without this,
+    /// the topics of each fork would stay, and after a few forks there would be no room
+    /// for new ones.
+    fn forget_topics(&mut self) {
+        let mut used = Vec::new();
+        for topic in &self.topics {
+            let is_used = topic.joined
+                || !topic.mesh.is_empty()
+                || !topic.fanout.is_empty()
+                || !topic.backoff.is_empty();
+            used.push(is_used);
+        }
+        for peer in &self.peers {
+            for place in &peer.topics {
+                if let Some(is_used) = used.get_mut(*place) {
+                    *is_used = true;
+                }
+            }
+        }
+        self.records.mark_topics(&mut used);
+        self.timing.mark_topics(&mut used);
+        for peer in self.peers.iter_mut() {
+            let counters = std::mem::take(&mut peer.counters);
+            for counters in counters {
+                if used.get(counters.topic) == Some(&true) {
+                    peer.counters.push(counters);
+                }
+            }
+        }
+        let mut place = 0usize;
+        for topic in self.topics.iter_mut() {
+            if used.get(place) == Some(&false) && !topic.is_free {
+                *topic = Topic::new(&[]);
+                topic.is_free = true;
+            }
+            place = place.saturating_add(1);
+        }
+        self.names
+            .retain(|_, place| used.get(*place) == Some(&true));
     }
 
     fn score_at(&self, place: usize, now: u64) -> f64 {
@@ -362,6 +434,24 @@ impl Gossipsub {
         }
         if !is_bad {
             self.forget(number);
+            return;
+        }
+        // The one that left first makes room.
+        let mut kept = 0usize;
+        let mut first: Option<(u64, u64)> = None;
+        for peer in &self.peers {
+            if let Some(left) = peer.left {
+                kept = kept.saturating_add(1);
+                match first {
+                    Some((earliest, _)) if earliest <= left => {}
+                    _ => first = Some((left, peer.number)),
+                }
+            }
+        }
+        if kept > MOST_RETAINED {
+            if let Some((_, number)) = first {
+                self.forget(number);
+            }
         }
     }
 
@@ -576,6 +666,8 @@ impl Gossipsub {
         let Some(place) = self.topic_or_new(name) else {
             return false;
         };
+        // What a peer has promised of it will be a copy, and so would keep no promise.
+        self.keep_promise(id);
         self.records.add(Record {
             id: *id,
             topic: place,
@@ -746,12 +838,13 @@ impl Gossipsub {
             return Ok(());
         }
         let id = rules.message_id(name, data);
-        self.keep_promise(&id);
         if self.records.has(&id) {
             self.timing.has(&id, number, now);
             self.receive_copy(&id, number, now);
             return Ok(());
         }
+        // Promises are made only for messages that weren't seen, so a copy keeps none.
+        self.keep_promise(&id);
         if self.records.pending() >= self.config.most_pending {
             return Ok(());
         }
@@ -924,7 +1017,14 @@ impl Gossipsub {
                 Field::Bytes(4, bytes) => self.receive_prune(number, from, bytes, now)?,
                 Field::Bytes(5, bytes) => {
                     let beat = self.beat;
-                    let ids = read_ids(bytes, 1, self.config.most_ihave_ids)?;
+                    // Once a peer has refused all it may, the rest isn't looked at.
+                    let mut most = self.config.most_ihave_ids;
+                    if let Some(peer) = self.numbered(number) {
+                        if peer.unwanted_room() < most {
+                            most = peer.unwanted_room();
+                        }
+                    }
+                    let ids = read_ids(bytes, 1, most)?;
                     for id in &ids {
                         self.timing.has(id, number, now);
                     }
@@ -1089,7 +1189,8 @@ impl Gossipsub {
         self.beat = self.beat.saturating_add(1);
         self.break_promises(now);
         let interval = self.config.scores.decay_interval;
-        if now.saturating_sub(self.decayed) >= interval {
+        let decays = now.saturating_sub(self.decayed) >= interval;
+        if decays {
             self.decayed = now;
             self.decay(now);
         }
@@ -1124,6 +1225,9 @@ impl Gossipsub {
         let from = from.saturating_sub(self.config.history_length);
         let expired = now.saturating_sub(self.config.seen_ttl);
         self.records.clean(from, expired);
+        if decays {
+            self.forget_topics();
+        }
         let history = self.beat.saturating_sub(self.config.history_length);
         for peer in self.peers.iter_mut() {
             peer.ihaves = 0;

@@ -36,6 +36,17 @@ pub struct Record {
     pub asked: Vec<(u64, u32)>,
 }
 
+/// A key for a table whose keys others choose: they can't tell which share a place.
+pub fn secret_key(secret: &[u8; 32], bytes: &[u8]) -> (u64, u64) {
+    let mut text = secret.to_vec();
+    text.extend_from_slice(bytes);
+    let h = sha256(&text);
+    (
+        u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]),
+        u64::from_le_bytes([h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]]),
+    )
+}
+
 pub struct Records {
     /// Hides from others which ids share a place in the table.
     secret: [u8; 32],
@@ -63,13 +74,7 @@ impl Records {
     }
 
     fn key(&self, id: &MessageId) -> (u64, u64) {
-        let mut text = self.secret.to_vec();
-        text.extend_from_slice(id);
-        let h = sha256(&text);
-        (
-            u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]),
-            u64::from_le_bytes([h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]]),
-        )
+        secret_key(&self.secret, id)
     }
 
     pub fn has(&self, id: &MessageId) -> bool {
@@ -182,5 +187,14 @@ impl Records {
     /// How many messages wait for a verdict.
     pub fn pending(&self) -> usize {
         self.pending
+    }
+
+    /// Marks the topics that records refer to.
+    pub fn mark_topics(&self, used: &mut [bool]) {
+        for record in &self.list {
+            if let Some(is_used) = used.get_mut(record.topic) {
+                *is_used = true;
+            }
+        }
     }
 }

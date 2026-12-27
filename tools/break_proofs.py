@@ -94,6 +94,9 @@ FAULTS = [
         ("if let Some((_, median, _)) = mesh.get(mesh.len() / 2) {", "if let (_, median, _) = &mesh[mesh.len() / 2] {")]),
     ("gossipsub", "router.rs", "a division by zero", [
         ("turn.checked_rem(self.config.swap_ticks) == Some(0)", "turn % self.config.swap_ticks == 0")]),
+    ("gossipsub", "router.rs", "an index past the end", [
+        ("                if let Some(is_used) = used.get_mut(*place) {\n                    *is_used = true;\n                }",
+         "                used[*place] = true;")]),
     ("gossipsub", "timing.rs", "an underflow", [
         ("timed.had.push((number, now.saturating_sub(timed.since)));", "timed.had.push((number, now - timed.since));")]),
     ("p2p_connection", "connection.rs", "an underflow", [
@@ -117,7 +120,7 @@ HARMLESS = [
     ("mplex", "connection.rs", "the size was cut to what is left", [
         ("self.data_left.saturating_sub(size as u32)", "self.data_left - size as u32")]),
     ("gossipsub", "router.rs", "a topic was just added", [
-        ("Some(self.topics.len().saturating_sub(1))", "Some(self.topics.len() - 1)")]),
+        ("let place = self.topics.len().saturating_sub(1);", "let place = self.topics.len() - 1;")]),
 ]
 
 

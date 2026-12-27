@@ -183,4 +183,13 @@ impl Records {
     pub fn pending(&self) -> usize {
         self.pending
     }
+
+    /// Marks the topics that records refer to.
+    pub fn mark_topics(&self, used: &mut [bool]) {
+        for record in &self.list {
+            if let Some(is_used) = used.get_mut(record.topic) {
+                *is_used = true;
+            }
+        }
+    }
 }

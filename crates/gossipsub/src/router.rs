@@ -61,6 +61,23 @@ struct Topic {
     /// Whom messages are sent to if this side isn't subscribed, and when it last was so.
     fanout: Vec<u64>,
     published: u64,
+    /// Whether nothing refers to the place any more, so that another topic can have it.
+    is_free: bool,
+}
+
+impl Topic {
+    fn new(name: &[u8]) -> Topic {
+        Topic {
+            name: name.to_vec(),
+            config: TopicConfig::neutral(),
+            joined: false,
+            mesh: Vec::new(),
+            backoff: Vec::new(),
+            fanout: Vec::new(),
+            published: 0,
+            is_free: false,
+        }
+    }
 }
 
 pub struct Gossipsub {
@@ -195,7 +212,7 @@ impl Gossipsub {
     fn topic(&self, name: &[u8]) -> Option<usize> {
         let mut place = 0usize;
         for topic in &self.topics {
-            if &topic.name[..] == name {
+            if !topic.is_free && &topic.name[..] == name {
                 return Some(place);
             }
             place = place.saturating_add(1);
@@ -203,24 +220,66 @@ impl Gossipsub {
         None
     }
 
-    /// The place of a topic, which is added if there is room.
+    /// The place of a topic, which is added if there is room. A place that was freed is
+    /// taken first.
     fn topic_or_new(&mut self, name: &[u8]) -> Option<usize> {
         if let Some(place) = self.topic(name) {
             return Some(place);
         }
+        let mut place = 0usize;
+        for topic in self.topics.iter_mut() {
+            if topic.is_free {
+                *topic = Topic::new(name);
+                return Some(place);
+            }
+            place = place.saturating_add(1);
+        }
         if self.topics.len() >= self.config.most_topics {
             return None;
         }
-        self.topics.push(Topic {
-            name: name.to_vec(),
-            config: TopicConfig::neutral(),
-            joined: false,
-            mesh: Vec::new(),
-            backoff: Vec::new(),
-            fanout: Vec::new(),
-            published: 0,
-        });
+        self.topics.push(Topic::new(name));
         Some(self.topics.len().saturating_sub(1))
+    }
+
+    /// Frees the places of the topics to which nothing refers any more: neither this side
+    /// nor a peer follows them, no message of theirs is remembered, and no peer has to
+    /// stay out of their mesh. The counters of their scores go with them. Without this,
+    /// the topics of each fork would stay, and after a few forks there would be no room
+    /// for new ones.
+    fn forget_topics(&mut self) {
+        let mut used = Vec::new();
+        for topic in &self.topics {
+            let is_used = topic.joined
+                || !topic.mesh.is_empty()
+                || !topic.fanout.is_empty()
+                || !topic.backoff.is_empty();
+            used.push(is_used);
+        }
+        for peer in &self.peers {
+            for place in &peer.topics {
+                if let Some(is_used) = used.get_mut(*place) {
+                    *is_used = true;
+                }
+            }
+        }
+        self.records.mark_topics(&mut used);
+        self.timing.mark_topics(&mut used);
+        for peer in self.peers.iter_mut() {
+            let counters = std::mem::take(&mut peer.counters);
+            for counters in counters {
+                if used.get(counters.topic) == Some(&true) {
+                    peer.counters.push(counters);
+                }
+            }
+        }
+        let mut place = 0usize;
+        for topic in self.topics.iter_mut() {
+            if used.get(place) == Some(&false) && !topic.is_free {
+                *topic = Topic::new(&[]);
+                topic.is_free = true;
+            }
+            place = place.saturating_add(1);
+        }
     }
 
     fn score_at(&self, place: usize, now: u64) -> f64 {
@@ -1089,7 +1148,8 @@ impl Gossipsub {
         self.beat = self.beat.saturating_add(1);
         self.break_promises(now);
         let interval = self.config.scores.decay_interval;
-        if now.saturating_sub(self.decayed) >= interval {
+        let decays = now.saturating_sub(self.decayed) >= interval;
+        if decays {
             self.decayed = now;
             self.decay(now);
         }
@@ -1124,6 +1184,9 @@ impl Gossipsub {
         let from = from.saturating_sub(self.config.history_length);
         let expired = now.saturating_sub(self.config.seen_ttl);
         self.records.clean(from, expired);
+        if decays {
+            self.forget_topics();
+        }
         let history = self.beat.saturating_sub(self.config.history_length);
         for peer in self.peers.iter_mut() {
             peer.ihaves = 0;

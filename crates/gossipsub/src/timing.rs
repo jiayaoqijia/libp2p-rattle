@@ -80,6 +80,15 @@ impl Timing {
         }
     }
 
+    /// Marks the topics of the messages that are timed.
+    pub fn mark_topics(&self, used: &mut [bool]) {
+        for timed in &self.list {
+            if let Some(is_used) = used.get_mut(timed.topic) {
+                *is_used = true;
+            }
+        }
+    }
+
     /// Takes out the messages that all peers have had time for.
     pub fn take_settled(&mut self, now: u64) -> Vec<Timed> {
         let mut out = Vec::new();

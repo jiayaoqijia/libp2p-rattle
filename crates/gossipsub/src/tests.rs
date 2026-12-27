@@ -1063,3 +1063,66 @@ fn noise_as_input() {
         }
     }
 }
+
+/// A network in which every name is a topic.
+struct Open;
+
+impl Rules for Open {
+    fn message_id(&self, topic: &[u8], data: &[u8]) -> MessageId {
+        Simple.message_id(topic, data)
+    }
+
+    fn is_topic(&self, _: &[u8]) -> bool {
+        true
+    }
+}
+
+/// Subscribes to topics, or ends that.
+fn follow(names: &[Vec<u8>], subscribes: bool) -> Vec<u8> {
+    let mut rpc = Vec::new();
+    for name in names {
+        let mut inner = Vec::new();
+        put_number(&mut inner, 1, subscribes as u64);
+        put_bytes(&mut inner, 2, name);
+        put_bytes(&mut rpc, 1, &inner);
+    }
+    rpc
+}
+
+/// Each fork brings some 200 new topics, and those of the fork before are left. They
+/// have to make room, or a node that runs long enough can't join the topics of a fork.
+#[test]
+fn old_topics_make_room() {
+    let mut node = router(1);
+    let id = peer(0);
+    node.connect(&id, Version::V12, true, &[], 0);
+    let mut now = 0;
+    for fork in 0..10u32 {
+        let mut names = Vec::new();
+        for i in 0..300u32 {
+            names.push(format!("/eth2/{fork:08x}/topic_{i:03}/ssz_snappy").into_bytes());
+        }
+        node.receive(&id, &follow(&names, true), &Open, now)
+            .unwrap();
+        assert!(node.subscribe(&names[0], block_topic(), now), "{fork}");
+        assert!(node.mesh(&names[0]) == [id]);
+        // A message, which is remembered for two epochs.
+        let mut inner = Vec::new();
+        put_bytes(&mut inner, 2, &[fork as u8; 30]);
+        put_bytes(&mut inner, 4, &names[0]);
+        let mut rpc = Vec::new();
+        put_bytes(&mut rpc, 2, &inner);
+        node.receive(&id, &rpc, &Open, now).unwrap();
+        for id in messages(&mut node) {
+            node.report(&id, Verdict::Accept, now);
+        }
+        // The fork is over for both.
+        node.unsubscribe(&names[0], now);
+        node.receive(&id, &follow(&names, false), &Open, now)
+            .unwrap();
+        for _ in 0..3 {
+            now += 400_000;
+            node.heartbeat(now);
+        }
+    }
+}

@@ -1015,7 +1015,14 @@ impl Gossipsub {
                 Field::Bytes(4, bytes) => self.receive_prune(number, from, bytes, now)?,
                 Field::Bytes(5, bytes) => {
                     let beat = self.beat;
-                    let ids = read_ids(bytes, 1, self.config.most_ihave_ids)?;
+                    // Once a peer has refused all it may, the rest isn't looked at.
+                    let mut most = self.config.most_ihave_ids;
+                    if let Some(peer) = self.numbered(number) {
+                        if peer.unwanted_room() < most {
+                            most = peer.unwanted_room();
+                        }
+                    }
+                    let ids = read_ids(bytes, 1, most)?;
                     for id in &ids {
                         self.timing.has(id, number, now);
                     }

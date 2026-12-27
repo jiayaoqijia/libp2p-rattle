@@ -805,12 +805,13 @@ impl Gossipsub {
             return Ok(());
         }
         let id = rules.message_id(name, data);
-        self.keep_promise(&id);
         if self.records.has(&id) {
             self.timing.has(&id, number, now);
             self.receive_copy(&id, number, now);
             return Ok(());
         }
+        // Promises are made only for messages that weren't seen, so a copy keeps none.
+        self.keep_promise(&id);
         if self.records.pending() >= self.config.most_pending {
             return Ok(());
         }

@@ -7,10 +7,11 @@
 use crate::config::{Config, TopicConfig};
 use crate::peer::{Peer, Version};
 use crate::random::Random;
-use crate::records::{MessageId, Record, Records, Verdict};
+use crate::records::{MessageId, Record, Records, Verdict, secret_key};
 use crate::score::{shrink, surplus};
 use crate::timing::Timing;
 use p2p_address::PeerId;
+use p2p_table::Table;
 use p2p_wire::{BadMessage, Field, next_field};
 
 /// What the network's rules decide.
@@ -88,6 +89,9 @@ pub struct Gossipsub {
     config: Config,
     random: Random,
     topics: Vec<Topic>,
+    /// The places of the topics, by a secret hash of their names, which others choose.
+    names: Table<(u64, u64), usize>,
+    secret: [u8; 32],
     peers: Vec<Peer>,
     records: Records,
     /// Who has promised which message until when.
@@ -161,6 +165,8 @@ impl Gossipsub {
             config,
             random: Random::new(seed),
             topics: Vec::new(),
+            names: Table::new(),
+            secret: *seed,
             peers: Vec::new(),
             records: Records::new(seed),
             promises: Vec::new(),
@@ -214,14 +220,11 @@ impl Gossipsub {
     }
 
     fn topic(&self, name: &[u8]) -> Option<usize> {
-        let mut place = 0usize;
-        for topic in &self.topics {
-            if !topic.is_free && &topic.name[..] == name {
-                return Some(place);
-            }
-            place = place.saturating_add(1);
+        let place = *self.names.get(&secret_key(&self.secret, name))?;
+        match self.topics.get(place) {
+            Some(topic) if !topic.is_free && &topic.name[..] == name => Some(place),
+            _ => None,
         }
-        None
     }
 
     /// The place of a topic, which is added if there is room. A place that was freed is
@@ -230,10 +233,12 @@ impl Gossipsub {
         if let Some(place) = self.topic(name) {
             return Some(place);
         }
+        let key = secret_key(&self.secret, name);
         let mut place = 0usize;
         for topic in self.topics.iter_mut() {
             if topic.is_free {
                 *topic = Topic::new(name);
+                self.names.insert(key, place);
                 return Some(place);
             }
             place = place.saturating_add(1);
@@ -242,7 +247,9 @@ impl Gossipsub {
             return None;
         }
         self.topics.push(Topic::new(name));
-        Some(self.topics.len().saturating_sub(1))
+        let place = self.topics.len().saturating_sub(1);
+        self.names.insert(key, place);
+        Some(place)
     }
 
     /// Frees the places of the topics to which nothing refers any more: neither this side
@@ -284,6 +291,8 @@ impl Gossipsub {
             }
             place = place.saturating_add(1);
         }
+        self.names
+            .retain(|_, place| used.get(*place) == Some(&true));
     }
 
     fn score_at(&self, place: usize, now: u64) -> f64 {

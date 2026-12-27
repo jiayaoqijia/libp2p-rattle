@@ -1126,3 +1126,35 @@ fn old_topics_make_room() {
         }
     }
 }
+
+/// A peer with a bad score is kept for a while after it leaves, but only so many are.
+#[test]
+fn few_bad_peers_are_kept() {
+    let mut node = node_with(0);
+    let mut inner = Vec::new();
+    put_bytes(&mut inner, 2, &[1; 30]);
+    put_bytes(&mut inner, 4, TOPIC);
+    put_bytes(&mut inner, 5, b"signature");
+    let mut signed = Vec::new();
+    put_bytes(&mut signed, 2, &inner);
+    // The first misbehaves, leaves and comes back with its score.
+    let first = peer(0);
+    node.connect(&first, Version::V12, false, &[], 0);
+    node.receive(&first, &signed, &Simple, 0).unwrap();
+    node.disconnect(&first, 0);
+    node.connect(&first, Version::V12, false, &[], 1);
+    assert!(node.score(&first, 1) < Some(0.0));
+    node.disconnect(&first, 1);
+    // A thousand others do the same later, and the first one is forgotten.
+    for p in 1..=1000 {
+        let id = peer(p);
+        node.connect(&id, Version::V12, false, &[], 2);
+        node.receive(&id, &signed, &Simple, 2).unwrap();
+        node.disconnect(&id, 2);
+    }
+    node.connect(&first, Version::V12, false, &[], 3);
+    assert!(node.score(&first, 3) >= Some(0.0));
+    // The last is still known.
+    node.connect(&peer(1000), Version::V12, false, &[], 3);
+    assert!(node.score(&peer(1000), 3) < Some(0.0));
+}

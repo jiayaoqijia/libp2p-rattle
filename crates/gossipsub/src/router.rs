@@ -42,6 +42,10 @@ const LONGEST_BACKOFF: u64 = 86_400_000;
 /// How many messages wait at most for a peer that has promised them.
 const MOST_PROMISES: usize = 4096;
 
+/// How many peers with a bad score are kept at most after they have left. New peer ids
+/// cost nothing, so more would only make each look-up slower.
+const MOST_RETAINED: usize = 1000;
+
 /// A peer that isn't in the mesh has to be so much faster than the one that leaves, in
 /// milliseconds, unless this side doesn't know it yet.
 const GAIN: f64 = 20.0;
@@ -421,6 +425,24 @@ impl Gossipsub {
         }
         if !is_bad {
             self.forget(number);
+            return;
+        }
+        // The one that left first makes room.
+        let mut kept = 0usize;
+        let mut first: Option<(u64, u64)> = None;
+        for peer in &self.peers {
+            if let Some(left) = peer.left {
+                kept = kept.saturating_add(1);
+                match first {
+                    Some((earliest, _)) if earliest <= left => {}
+                    _ => first = Some((left, peer.number)),
+                }
+            }
+        }
+        if kept > MOST_RETAINED {
+            if let Some((_, number)) = first {
+                self.forget(number);
+            }
         }
     }
 

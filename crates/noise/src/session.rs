@@ -48,7 +48,7 @@ pub struct Session {
     sends: Cipher,
     receives: Cipher,
     remote: PublicKey,
-    input: Vec<u8>,
+    pub(crate) input: Vec<u8>,
 }
 
 /// Appends a message with its length, if it isn't too long.
@@ -236,7 +236,12 @@ impl Session {
                 None => return Err(NoiseError::Message),
             }
         }
-        self.input = rest.to_vec();
+        // A long message comes in many parts, so it isn't moved for each of them.
+        self.input = if rest.len() < input.len() {
+            rest.to_vec()
+        } else {
+            input
+        };
         Ok(())
     }
 }

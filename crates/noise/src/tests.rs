@@ -120,6 +120,24 @@ fn a_session_in_pieces() {
     }
 }
 
+/// The start of a long message stays where it is while the rest comes in small parts.
+#[test]
+fn a_long_message_in_small_parts() {
+    let (mut first, mut second) = sessions(1000);
+    let text: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
+    let mut wire = Vec::new();
+    first.send(&text, &mut wire).unwrap();
+    let (mut got, mut moves) = (Vec::new(), 0);
+    for piece in wire.chunks(16) {
+        let place = second.input.as_ptr();
+        second.receive(piece, &mut got).unwrap();
+        moves += (second.input.as_ptr() != place) as usize;
+    }
+    assert_eq!(got, text);
+    // It only moves when it needs more room, which doubles.
+    assert!(moves < 100, "{moves}");
+}
+
 /// What comes right after the last message of the handshake isn't lost.
 #[test]
 fn text_with_the_last_message() {

@@ -44,7 +44,7 @@ pub enum Event {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BrokenRules;
 
-struct Stream {
+pub(crate) struct Stream {
     id: u32,
     /// Whether the other side knows of the stream.
     accepted: bool,
@@ -53,12 +53,27 @@ struct Stream {
     receive_window: u32,
     /// How much was used up since the last update of the window.
     used: u32,
-    /// What waits for the window to open.
-    waiting: Vec<u8>,
+    /// What waits for the window to open, after `gone` bytes that were sent. Those are
+    /// dropped only once they are more than half of the vector: dropping them moves all the
+    /// others, and an update of the window may let out as little as one byte.
+    pub(crate) waiting: Vec<u8>,
+    gone: usize,
     /// Whether this side ends the stream after what waits, and whether it has said so.
     finishes: bool,
     finished: bool,
     remote_finished: bool,
+}
+
+impl Stream {
+    /// How many bytes wait for the window to open.
+    fn left(&self) -> usize {
+        self.waiting.len().saturating_sub(self.gone)
+    }
+
+    /// Whether both sides have finished it.
+    fn is_over(&self) -> bool {
+        self.finished && self.remote_finished
+    }
 }
 
 pub struct Yamux {
@@ -66,7 +81,7 @@ pub struct Yamux {
     /// Whether this side dialed. Its streams then have odd numbers.
     dialed: bool,
     next: u32,
-    streams: Vec<Stream>,
+    pub(crate) streams: Vec<Stream>,
     /// The start of a header.
     input: Vec<u8>,
     output: Vec<u8>,
@@ -79,7 +94,7 @@ pub struct Yamux {
 
 /// The end of a stream's data, and the same with the first frame of a stream.
 fn finish_if_done(stream: &mut Stream, output: &mut Vec<u8>) {
-    if stream.finishes && !stream.finished && stream.waiting.is_empty() {
+    if stream.finishes && !stream.finished && stream.left() == 0 {
         stream.finished = true;
         let header = Header {
             kind: DATA,
@@ -91,27 +106,31 @@ fn finish_if_done(stream: &mut Stream, output: &mut Vec<u8>) {
     }
 }
 
-/// Sends as much as the window allows.
+/// Sends as much as the window allows. What that costs depends on what it lets out, and not
+/// on what still waits: no more bytes are moved than were sent since the last time.
 fn flush(stream: &mut Stream, output: &mut Vec<u8>) {
-    let size = stream.waiting.len().min(stream.send_window as usize);
-    if let Some(data) = stream.waiting.get(..size) {
-        for piece in data.chunks(LARGEST_FRAME) {
-            let header = Header {
-                kind: DATA,
-                flags: 0,
-                stream: stream.id,
-                length: piece.len() as u32,
-            };
-            header.write(output);
-            output.extend_from_slice(piece);
-        }
-    }
+    let size = stream.left().min(stream.send_window as usize);
     if size > 0 {
+        let end = stream.gone.saturating_add(size);
+        if let Some(data) = stream.waiting.get(stream.gone..end) {
+            for piece in data.chunks(LARGEST_FRAME) {
+                let header = Header {
+                    kind: DATA,
+                    flags: 0,
+                    stream: stream.id,
+                    length: piece.len() as u32,
+                };
+                header.write(output);
+                output.extend_from_slice(piece);
+            }
+        }
         stream.send_window = stream.send_window.saturating_sub(size as u32);
-        stream.waiting = match stream.waiting.get(size..) {
-            Some(rest) => rest.to_vec(),
-            None => Vec::new(),
-        };
+        stream.gone = end;
+        if stream.gone > stream.waiting.len() / 2 {
+            let gone = stream.gone.min(stream.waiting.len());
+            stream.waiting = stream.waiting.split_off(gone);
+            stream.gone = 0;
+        }
     }
     finish_if_done(stream, output);
 }
@@ -172,7 +191,7 @@ impl Yamux {
     /// Forgets a stream that both sides have finished.
     fn remove_if_over(&mut self, id: u32) {
         let is_over = match self.find(id) {
-            Some(stream) => stream.finished && stream.remote_finished,
+            Some(stream) => stream.is_over(),
             None => false,
         };
         if is_over {
@@ -188,6 +207,7 @@ impl Yamux {
             receive_window: self.config.window,
             used: 0,
             waiting: Vec::new(),
+            gone: 0,
             finishes: false,
             finished: false,
             remote_finished: false,
@@ -242,7 +262,7 @@ impl Yamux {
     /// How many bytes wait for the window of a stream.
     pub fn waiting(&mut self, id: u32) -> usize {
         match self.find(id) {
-            Some(stream) => stream.waiting.len(),
+            Some(stream) => stream.left(),
             None => 0,
         }
     }
@@ -424,10 +444,15 @@ impl Yamux {
     /// Handles data or a window for a stream. If the stream is unknown, it was cut off by
     /// this side a moment ago, and what still comes for it is dropped.
     fn receive_frame(&mut self, id: u32, header: &Header, events: &mut Vec<Event>) -> bool {
+        if header.flags == 0 && header.length == 0 {
+            // It says nothing, so the stream isn't even looked for.
+            return true;
+        }
         let mut output = std::mem::take(&mut self.output);
         let is_data = header.kind == DATA;
         let mut is_good = true;
         let mut is_finished = false;
+        let mut is_over = false;
         if let Some(stream) = self.find(id) {
             if header.has(ACK) {
                 stream.accepted = true;
@@ -438,6 +463,7 @@ impl Yamux {
                     && !(stream.remote_finished && header.length > 0);
                 stream.receive_window = stream.receive_window.saturating_sub(header.length);
             } else {
+                // What is more than fits is dropped, so the window never gets smaller.
                 stream.send_window = stream.send_window.saturating_add(header.length);
                 flush(stream, &mut output);
             }
@@ -445,16 +471,19 @@ impl Yamux {
                 stream.remote_finished = true;
                 is_finished = true;
             }
+            is_over = stream.is_over();
         }
         self.output = output;
         if is_data && header.length > 0 {
             self.data_stream = id;
             self.data_left = header.length;
-        } else if is_finished {
-            events.push(Event::Finished(id));
-        }
-        if !(is_data && header.length > 0) {
-            self.remove_if_over(id);
+        } else {
+            if is_finished {
+                events.push(Event::Finished(id));
+            }
+            if is_over {
+                self.remove(id);
+            }
         }
         is_good
     }

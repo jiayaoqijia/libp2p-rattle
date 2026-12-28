@@ -85,6 +85,14 @@ impl Topic {
     }
 }
 
+/// A message that a peer says it has, and that it was asked for.
+struct Promise {
+    number: u64,
+    topic: usize,
+    id: MessageId,
+    until: u64,
+}
+
 pub struct Gossipsub {
     config: Config,
     random: Random,
@@ -94,8 +102,7 @@ pub struct Gossipsub {
     secret: [u8; 32],
     peers: Vec<Peer>,
     records: Records,
-    /// Who has promised which message until when.
-    promises: Vec<(u64, MessageId, u64)>,
+    promises: Vec<Promise>,
     timing: Timing,
     events: Vec<Event>,
     /// How many connections and heartbeats there were.
@@ -654,6 +661,14 @@ impl Gossipsub {
         for number in mesh {
             self.prune(place, number, self.config.unsubscribe_backoff, now);
         }
+        // From now on this side doesn't look at messages of the topic, so nobody could keep
+        // a promise.
+        let promises = std::mem::take(&mut self.promises);
+        for promise in promises {
+            if promise.topic != place {
+                self.promises.push(promise);
+            }
+        }
     }
 
     // Messages.
@@ -898,7 +913,7 @@ impl Gossipsub {
         }
         let promises = std::mem::take(&mut self.promises);
         for promise in promises {
-            if promise.1 != *id {
+            if promise.id != *id {
                 self.promises.push(promise);
             }
         }
@@ -1043,13 +1058,7 @@ impl Gossipsub {
     /// Asks for the announced messages that weren't seen yet.
     fn receive_ihave(&mut self, number: u64, message: &[u8], now: u64) -> Result<(), BadMessage> {
         let (name, _) = read_topic(message)?;
-        let is_joined = match self.topic(name) {
-            Some(place) => match self.topics.get(place) {
-                Some(topic) => topic.joined,
-                None => false,
-            },
-            None => false,
-        };
+        let topic = self.topic(name);
         let (most, most_messages) = (self.config.most_ihave_ids, self.config.most_ihave_messages);
         let mut room = 0;
         if let Some(peer) = self.numbered(number) {
@@ -1058,6 +1067,13 @@ impl Gossipsub {
                 room = most.saturating_sub(peer.asked);
             }
         }
+        let Some(topic) = topic else {
+            return Ok(());
+        };
+        let is_joined = match self.topics.get(topic) {
+            Some(topic) => topic.joined,
+            None => false,
+        };
         if !is_joined || room == 0 {
             return Ok(());
         }
@@ -1074,7 +1090,12 @@ impl Gossipsub {
         // One of them, by chance, shows whether the peer sends what it announces.
         if self.promises.len() < MOST_PROMISES {
             let until = now.saturating_add(self.config.iwant_followup);
-            self.promises.push((number, *first, until));
+            self.promises.push(Promise {
+                number,
+                topic,
+                id: *first,
+                until,
+            });
         }
         let limit = self.config.largest_rpc;
         if let Some(peer) = self.numbered(number) {
@@ -1244,11 +1265,11 @@ impl Gossipsub {
     /// Punishes the peers that haven't sent what they announced.
     fn break_promises(&mut self, now: u64) {
         let promises = std::mem::take(&mut self.promises);
-        for (number, id, until) in promises {
-            if until > now {
-                self.promises.push((number, id, until));
+        for promise in promises {
+            if promise.until > now {
+                self.promises.push(promise);
             } else {
-                self.punish(number, 1.0);
+                self.punish(promise.number, 1.0);
             }
         }
     }

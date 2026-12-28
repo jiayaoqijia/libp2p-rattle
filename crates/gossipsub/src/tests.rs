@@ -6,6 +6,7 @@ use p2p_address::PeerId;
 use p2p_wire::{Field, next_field, put_bytes, put_number};
 
 const TOPIC: &[u8] = b"/eth2/01020304/beacon_block/ssz_snappy";
+const VOTES: &[u8] = b"/eth2/01020304/beacon_attestation_1/ssz_snappy";
 
 /// A network whose messages are named by their first 20 bytes.
 struct Simple;
@@ -171,9 +172,13 @@ fn with_ids(number: u32, ids: &[&[u8]]) -> Vec<u8> {
 }
 
 fn message(data: &[u8]) -> Vec<u8> {
+    message_on(TOPIC, data)
+}
+
+fn message_on(topic: &[u8], data: &[u8]) -> Vec<u8> {
     let mut inner = Vec::new();
     put_bytes(&mut inner, 2, data);
-    put_bytes(&mut inner, 4, TOPIC);
+    put_bytes(&mut inner, 4, topic);
     let mut out = Vec::new();
     put_bytes(&mut out, 2, &inner);
     out
@@ -366,6 +371,69 @@ fn a_promise_of_what_this_side_publishes() {
         node.heartbeat(now + 3500);
     }
     assert!(node.score(&id, 90_000) >= Some(0.0));
+}
+
+/// A node that follows votes too, with `count` peers.
+fn node_with_votes(count: usize, config: Config) -> Gossipsub {
+    let mut node = Gossipsub::new(config, &[1; 32], 0);
+    node.subscribe(TOPIC, block_topic(), 0);
+    let votes = TopicConfig::ethereum(&Clock::mainnet(), 0.1, 10.0, 5.0);
+    node.subscribe(VOTES, votes, 0);
+    for i in 0..count {
+        node.connect(&peer(i), Version::V12, true, &[], 0);
+    }
+    node
+}
+
+/// Whoever was asked for a message of a topic that this side has left since then can't keep
+/// the promise, and loses nothing, whether the message comes or not.
+#[test]
+fn promises_end_with_the_topic() {
+    for comes in [true, false] {
+        for leaves in [true, false] {
+            let mut node = node_with(1);
+            let id = peer(0);
+            node.take_rpcs();
+            for i in 0..20u8 {
+                let now = 5000 + 10_000 * i as u64;
+                let ihave = named(1, &[&[100 + i; 20]]);
+                node.receive(&id, &ihave, &Simple, now).unwrap();
+                assert!(matches!(heard(&mut node, &id)[..], [Said::Iwant(_)]));
+                if leaves {
+                    node.unsubscribe(TOPIC, now);
+                }
+                if comes {
+                    let late = message(&[100 + i; 30]);
+                    node.receive(&id, &late, &Simple, now + 100).unwrap();
+                }
+                node.heartbeat(now + 3500);
+                if leaves {
+                    node.subscribe(TOPIC, block_topic(), now + 4000);
+                }
+                node.take_rpcs();
+            }
+            let is_good = node.score(&id, 210_000) >= Some(0.0);
+            assert_eq!(is_good, comes || leaves, "{comes} {leaves}");
+        }
+    }
+}
+
+/// Only the promises of that topic end.
+#[test]
+fn promises_of_other_topics_stay() {
+    let mut node = node_with_votes(1, config());
+    let id = peer(0);
+    for i in 0..20u8 {
+        let now = 5000 + 10_000 * i as u64;
+        let ihave = named(1, &[&[100 + i; 20]]);
+        node.receive(&id, &ihave, &Simple, now).unwrap();
+        node.unsubscribe(VOTES, now);
+        node.heartbeat(now + 3500);
+        let votes = TopicConfig::ethereum(&Clock::mainnet(), 0.1, 10.0, 5.0);
+        node.subscribe(VOTES, votes, now + 4000);
+        node.take_rpcs();
+    }
+    assert!(node.score(&id, 210_000) < Some(0.0));
 }
 
 #[test]

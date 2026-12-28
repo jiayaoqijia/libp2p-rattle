@@ -2,11 +2,11 @@
 
 What was run, what came out, and how to repeat it. What is proved is in
 [SOUNDNESS.md](../SOUNDNESS.md), and not here. The numbers are of 21 December 2026,
-those of the broken code of 27 December, and those of `gossipsub` of 29 December.
+those of the broken code of 27 December, and those of Cargo's tests of 29 December.
 
 | What | Result |
 |---|---|
-| [Cargo's tests](#cargos-tests) | 108 of 108 pass |
+| [Cargo's tests](#cargos-tests) | 114 of 114 pass |
 | [Vectors with the proved program](#vectors-with-the-proved-program) | 3 of 3 pass |
 | [Swapped peers](#swapped-peers) | Messages come 6 to 7 % sooner in a simulated network |
 | [Broken code](#broken-code) | 45 of 45 faults refused, 4 of 4 harmless changes accepted |
@@ -25,15 +25,16 @@ They run on any system. In these builds the cipher is a stand-in without a proof
 | Crate | Tests | Among them |
 |---|---|---|
 | `gossipsub` | 31 | Networks of nodes in memory, scores, floods, shares of the room for messages that wait, broken promises, grafts during a backoff, slow peers |
+| `yamux` | 12 | Windows, updates of any size and how many bytes they move, limits, resets, broken rules, streams and nonsense at random |
 | `mplex` | 10 | The specification's bytes, the same number on both sides, limits, resets, broken rules, streams and nonsense at random |
 | `p2p_connection` | 10 | Both multiplexers, a side with only mplex that dials or listens, and one that refuses yamux and sees each byte that is sent. 2000 conversations with a peer that has a good key and sends nonsense inside of the encryption. |
 | `p2p_address` | 9 | The keys and ids of libp2p's specification, a signature with the nonce of RFC 6979 |
-| `yamux` | 9 | Windows, limits, resets, broken rules, streams and nonsense at random |
-| `noise` | 7 | Vectors of cacophony and snow, changed and cut messages, keys that don't fit |
+| `noise` | 8 | Vectors of cacophony and snow, long messages in small parts, changed and cut messages, keys that don't fit |
 | `multistream`, `p2p_secp256k1`, `p2p_wire` | 5 each | The specifications' bytes |
 | `x25519` | 4 | RFC 7748 |
 | `identify`, `p2p_sha256`, `p2p_snappy` | 3 each | RFC 4231 |
 | `chacha20_poly1305`, `p2p_table` | 2 each | RFC 8439, on the stand-in |
+| `bin/peer` | 2 | A socket that takes the output in parts, and a long RPC in parts |
 
 ## Vectors with the proved program
 

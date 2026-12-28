@@ -15,6 +15,10 @@ specifications. The numbers behind the names are the commits that were read.
 | [go-mplex](https://github.com/libp2p/go-mplex) | 266d900 | What to do with late and wrong messages |
 | [js-libp2p](https://github.com/libp2p/js-libp2p), its mplex | 8c05200 | The same, as Lodestar has it |
 | [rust-libp2p](https://github.com/libp2p/rust-libp2p), its mplex | 1c9b3ca | The same, and streams that nobody reads |
+| [rust-yamux](https://github.com/libp2p/rust-yamux) | 057584b | What waits for a window, and updates of any size |
+| [go-yamux](https://github.com/libp2p/go-yamux) | 78c3484 | The same |
+| [jvm-libp2p](https://github.com/libp2p/jvm-libp2p), its yamux | afcf8e3 | The same, as Teku has it |
+| [js-libp2p-yamux](https://github.com/ChainSafe/js-libp2p-yamux) | 011e5c8 | The same |
 | [Nimbus](https://github.com/status-im/nimbus-eth2) | 51b25eb | How a client uses nim-libp2p |
 | [Grandine](https://github.com/grandinetech/grandine) | 3e3cf5f | How a client uses rust-libp2p |
 
@@ -57,6 +61,17 @@ specifications. The numbers behind the names are the commits that were read.
   one, and `Connection` promises that one number is one stream.
 - **Windows are opened at half**, as nim-libp2p and others do: an update for each read would
   double the frames, and one at the end would make the sender wait.
+- **An update costs what it lets out,** however much waits. A stream keeps what its window
+  doesn't allow yet in one vector, with the place up to which it was sent, and drops the
+  front only once that is more than half. So no more bytes are moved than were sent, and at
+  most twice of what waits is kept. js-libp2p and jvm-libp2p have a list of pieces for this,
+  and in rust-yamux and go-yamux the writer keeps its bytes and waits. Noise doesn't move the
+  start of a message for each part that comes either, nor does `bin/peer` with what waits for
+  the socket.
+- **A window stays at the most that fits,** which is a byte less than 4 GiB. The specification
+  doesn't say what an update beyond that means. rust-yamux and jvm-libp2p end the connection,
+  and in go-yamux the window starts again from zero. A frame without flags and length says
+  nothing, so its stream isn't even looked for.
 - **Streams have limits**: a number of open ones, 256 that aren't accepted, and a window for
   each, which are what Teku and Lodestar guard their multiplexers with.
 

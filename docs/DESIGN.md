@@ -71,7 +71,17 @@ specifications. The numbers behind the names are the commits that were read.
   choose ids that make the table slow.
 - **A promise for each IWANT** (go-libp2p): one of the ids that we ask for, chosen by chance,
   has to come within three seconds, or the peer's score falls. More would cost more memory
-  than it helps.
+  than it helps. The promises of a topic end when this side leaves it, since it doesn't look at
+  its messages from then on.
+- **Messages that wait for a verdict share a limited room,** in number (`most_pending`) and in
+  bytes (`most_pending_bytes`). `Rules::size` says how many bytes one takes, as only the user
+  knows what it unpacks. A peer can take a quarter of the room, or an equal part if fewer than
+  four are connected. Topics that aren't `is_vital` leave a quarter of the places and half of
+  the bytes to those that are. Lighthouse and Lodestar have a queue for each kind of message
+  behind their libraries, which has the same effect for kinds, but not for peers.
+- **A message that has no room wasn't seen,** as in go-libp2p, which drops it before it is
+  marked if the queue for validation is full. So it can come again, also from another peer,
+  and nobody loses score. rust-libp2p marks it first.
 - **IDONTWANT** (gossipsub 1.2) goes to the mesh for messages of 1000 bytes and
   more, as soon as they come and before they are validated, which is when it saves most.
 - **Prunes of peers outside of the mesh are ignored, and a backoff is a day at most**

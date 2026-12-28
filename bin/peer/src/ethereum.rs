@@ -4,7 +4,7 @@
 
 use gossipsub::{MessageId, Rules};
 use p2p_sha256::sha256;
-use p2p_snappy::{compress, decompress};
+use p2p_snappy::{compress, decompress, decompressed_length};
 use p2p_wire::put_varint;
 
 /// `MAX_PAYLOAD_SIZE` of the consensus specification.
@@ -46,6 +46,12 @@ impl Rules for Beacon {
 
     fn is_topic(&self, topic: &[u8]) -> bool {
         topic.len() < 100 && topic.starts_with(b"/eth2/") && topic.ends_with(b"/ssz_snappy")
+    }
+
+    /// What the message has once it is unpacked counts too.
+    fn size(&self, _: &[u8], data: &[u8]) -> usize {
+        let plain = decompressed_length(data).unwrap_or(0).min(MOST);
+        plain.saturating_add(data.len())
     }
 }
 

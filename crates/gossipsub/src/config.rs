@@ -51,8 +51,12 @@ pub struct Config {
     pub largest_rpc: usize,
     /// How many topics are known, of this side or of its peers.
     pub most_topics: usize,
-    /// How many messages may wait for a verdict.
+    /// How many messages may wait for a verdict, and how many bytes they may have. One
+    /// that has no room is dropped as if it had never come. Of four peers or more, each can
+    /// take a quarter of the room, and topics that aren't vital leave a quarter of the
+    /// messages and half of the bytes to those that are.
     pub most_pending: usize,
+    pub most_pending_bytes: usize,
     pub scores: ScoreConfig,
 }
 
@@ -90,6 +94,9 @@ pub struct TopicConfig {
     pub weight: f64,
     /// Whether messages are waited for, so that slow peers of the mesh are swapped.
     pub is_timed: bool,
+    /// Whether the network stands still without its messages. The others can't take all of
+    /// the room for messages that wait for a verdict.
+    pub is_vital: bool,
     /// For the time in the mesh, in units of `mesh_quantum`.
     pub mesh_weight: f64,
     pub mesh_quantum: u64,
@@ -217,6 +224,7 @@ impl TopicConfig {
         TopicConfig {
             weight,
             is_timed: false,
+            is_vital: false,
             mesh_weight: 10.0 / mesh_cap,
             mesh_quantum: clock.slot,
             mesh_cap,
@@ -238,7 +246,7 @@ impl TopicConfig {
 
     /// The numbers for blocks, of which there is one in each slot.
     pub fn beacon_block(clock: &Clock) -> TopicConfig {
-        TopicConfig::ethereum(clock, 0.5, 1.0, 20.0).timed()
+        TopicConfig::ethereum(clock, 0.5, 1.0, 20.0).timed().vital()
     }
 
     /// The same numbers for a topic whose messages are waited for.
@@ -248,11 +256,19 @@ impl TopicConfig {
         config
     }
 
+    /// The same numbers for a topic without whose messages the network stands still.
+    pub fn vital(self) -> TopicConfig {
+        let mut config = self;
+        config.is_vital = true;
+        config
+    }
+
     /// A topic that has no influence on scores.
     pub fn neutral() -> TopicConfig {
         TopicConfig {
             weight: 0.0,
             is_timed: false,
+            is_vital: false,
             mesh_weight: 0.0,
             mesh_quantum: 1000,
             mesh_cap: 0.0,
@@ -307,6 +323,7 @@ impl Config {
             largest_rpc: 12_234_442,
             most_topics: 1024,
             most_pending: 4096,
+            most_pending_bytes: 256 << 20,
             scores: ScoreConfig::ethereum(clock),
         }
     }

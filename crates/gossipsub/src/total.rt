@@ -12,6 +12,7 @@ mod records;
 mod router;
 mod score;
 mod timing;
+mod waiting;
 
 pub use config::{Clock, Config, ScoreConfig, TopicConfig, decay};
 pub use peer::Version;

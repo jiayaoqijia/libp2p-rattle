@@ -7,9 +7,10 @@
 use crate::config::{Config, TopicConfig};
 use crate::peer::{Peer, Version};
 use crate::random::Random;
-use crate::records::{MessageId, Record, Records, Verdict, secret_key};
+use crate::records::{MessageId, Place, Record, Records, Verdict, secret_key};
 use crate::score::{shrink, surplus};
 use crate::timing::Timing;
+use crate::waiting::Load;
 use p2p_address::PeerId;
 use p2p_table::Table;
 use p2p_wire::{BadMessage, Field, next_field};
@@ -20,6 +21,9 @@ pub trait Rules {
     fn message_id(&self, topic: &[u8], data: &[u8]) -> MessageId;
     /// Whether a topic exists. What peers say of others isn't kept.
     fn is_topic(&self, topic: &[u8]) -> bool;
+    /// How many bytes a message takes until its verdict, with what the user makes of it. It
+    /// counts for `most_pending_bytes`.
+    fn size(&self, topic: &[u8], data: &[u8]) -> usize;
 }
 
 /// What the user of the library has to know.
@@ -693,6 +697,12 @@ impl Gossipsub {
             data: data.to_vec(),
             senders: Vec::new(),
             asked: Vec::new(),
+            // It has its verdict, and takes no room.
+            place: Place {
+                number: 0,
+                is_vital: false,
+                bytes: 0,
+            },
         });
         let least = self.config.scores.publish_threshold;
         let good = Gossipsub::numbers(&self.followers(place, least, now));
@@ -814,6 +824,25 @@ impl Gossipsub {
         }
     }
 
+    /// Whether another message may wait for its verdict, if so many bytes of it come first
+    /// from this peer.
+    fn has_room(&self, topic: usize, number: u64, bytes: usize) -> bool {
+        let is_vital = match self.topics.get(topic) {
+            Some(topic) => topic.config.is_vital,
+            None => false,
+        };
+        let mut peers = 0usize;
+        for peer in &self.peers {
+            peers = peers.saturating_add(peer.left.is_none() as usize);
+        }
+        let most = Load {
+            messages: self.config.most_pending,
+            bytes: self.config.most_pending_bytes,
+        };
+        let waiting = &self.records.waiting;
+        waiting.has_room(number, is_vital, bytes, &most, peers)
+    }
+
     fn receive_message<R: Rules>(
         &mut self,
         number: u64,
@@ -842,10 +871,10 @@ impl Gossipsub {
         let Some(place) = self.topic(name) else {
             return Ok(());
         };
-        match self.topics.get(place) {
-            Some(topic) if topic.joined => {}
+        let is_vital = match self.topics.get(place) {
+            Some(topic) if topic.joined => topic.config.is_vital,
             _ => return Ok(()),
-        }
+        };
         if is_signed {
             if let Some(peer) = self.numbered(number) {
                 peer.counters(place).invalid += 1.0;
@@ -860,7 +889,9 @@ impl Gossipsub {
         }
         // Promises are made only for messages that weren't seen, so a copy keeps none.
         self.keep_promise(&id);
-        if self.records.pending() >= self.config.most_pending {
+        // Without room it doesn't count as seen, so that it can come again from any peer.
+        let bytes = rules.size(name, data);
+        if !self.has_room(place, number, bytes) {
             return Ok(());
         }
         self.records.add(Record {
@@ -873,6 +904,11 @@ impl Gossipsub {
             data: data.to_vec(),
             senders: vec![number],
             asked: Vec::new(),
+            place: Place {
+                number,
+                is_vital,
+                bytes,
+            },
         });
         if self.is_timed(place) {
             self.start_timing(place, &id, number, now);
@@ -1074,7 +1110,8 @@ impl Gossipsub {
             Some(topic) => topic.joined,
             None => false,
         };
-        if !is_joined || room == 0 {
+        // What has no room now would be dropped again. Peers announce it more than once.
+        if !is_joined || room == 0 || !self.has_room(topic, number, 0) {
             return Ok(());
         }
         let mut wanted: Vec<MessageId> = Vec::new();

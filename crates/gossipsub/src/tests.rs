@@ -1,9 +1,15 @@
 // The crate's small tests. They are apart from the code, because all of that is proved
 // never to panic, and a test that fails has to.
 
+use crate::copies::{Copies, KEPT};
+use crate::quick::Quick;
+use crate::records::{Place, Record, Records};
+use crate::waiting::Load;
+use crate::waste::Waste;
 use crate::*;
 use p2p_address::PeerId;
 use p2p_wire::{Field, next_field, put_bytes, put_number};
+use std::cell::Cell;
 
 const TOPIC: &[u8] = b"/eth2/01020304/beacon_block/ssz_snappy";
 const VOTES: &[u8] = b"/eth2/01020304/beacon_attestation_1/ssz_snappy";
@@ -1408,4 +1414,618 @@ fn few_bad_peers_are_kept() {
     // The last is still known.
     node.connect(&peer(1000), Version::V12, false, &[], 3);
     assert!(node.score(&peer(1000), 3) < Some(0.0));
+}
+
+/// A network whose messages come packed: a byte that means nothing, the size of the message
+/// once it is unpacked, and its name. It counts how many were unpacked.
+struct Packed(Cell<usize>);
+
+impl Rules for Packed {
+    fn message_id(&self, topic: &[u8], data: &[u8]) -> MessageId {
+        self.0.set(self.0.get() + 1);
+        let mut id = [0; 20];
+        id.copy_from_slice(&data[5..25]);
+        id[19] = topic.len() as u8;
+        id
+    }
+
+    fn is_topic(&self, topic: &[u8]) -> bool {
+        Simple.is_topic(topic)
+    }
+
+    fn size(&self, _: &[u8], data: &[u8]) -> usize {
+        let mut size = [0; 4];
+        size.copy_from_slice(&data[1..5]);
+        u32::from_le_bytes(size) as usize
+    }
+}
+
+fn unpacked() -> Packed {
+    Packed(Cell::new(0))
+}
+
+/// Message number `name`, packed in one of many ways.
+fn packed(way: u8, size: usize, name: u32) -> Vec<u8> {
+    let mut data = vec![way];
+    data.extend_from_slice(&(size as u32).to_le_bytes());
+    data.extend_from_slice(&name.to_le_bytes());
+    data.resize(40, 0);
+    data
+}
+
+/// A message is unpacked once, however often it comes, unless it was packed in another way.
+#[test]
+fn copies_are_known_by_their_bytes() {
+    let (mut node, rules) = (node_with_votes(6, config()), unpacked());
+    let data = packed(0, 1000, 1);
+    for by in [0, 1, 2, 0, 1, 2] {
+        node.receive(&peer(by), &message(&data), &rules, 0).unwrap();
+        assert_eq!(rules.0.get(), 1);
+    }
+    let found = messages(&mut node);
+    assert_eq!(found.len(), 1);
+    // Nor does it matter whether there is a verdict.
+    node.report(&found[0], Verdict::Accept, 0);
+    node.receive(&peer(3), &message(&data), &rules, 0).unwrap();
+    assert_eq!(rules.0.get(), 1);
+    // In other bytes it is unpacked once more, and is no new message.
+    let other = packed(1, 1000, 1);
+    for by in [0, 4, 5, 4] {
+        node.receive(&peer(by), &message(&other), &rules, 0)
+            .unwrap();
+        assert_eq!(rules.0.get(), 2);
+    }
+    node.receive(&peer(5), &message(&data), &rules, 0).unwrap();
+    assert_eq!(rules.0.get(), 2);
+    assert!(messages(&mut node).is_empty());
+    // The same bytes in another topic are another message.
+    node.receive(&peer(0), &message_on(VOTES, &data), &rules, 0)
+        .unwrap();
+    assert_eq!((rules.0.get(), messages(&mut node).len()), (3, 1));
+    // What this side has published is known too.
+    let own = packed(0, 1000, 2);
+    let id = rules.message_id(TOPIC, &own);
+    assert!(node.publish(TOPIC, &own, &id, 0));
+    node.receive(&peer(0), &message(&own), &rules, 0).unwrap();
+    assert_eq!((rules.0.get(), messages(&mut node).len()), (4, 0));
+    // All is forgotten after two epochs.
+    node.heartbeat(768_001);
+    for (count, way) in [(5, 0), (5, 0), (6, 1)] {
+        let data = message(&packed(way, 1000, 1));
+        node.receive(&peer(0), &data, &rules, 768_001).unwrap();
+        assert_eq!(rules.0.get(), count);
+    }
+    assert_eq!(messages(&mut node).len(), 1);
+}
+
+/// A copy counts for the same, whether it is known by its bytes or only once it is unpacked.
+/// Two nodes hear the same from the same peers, but to one all copies come in other bytes.
+#[test]
+fn copies_count_the_same_either_way() {
+    let mut votes = TopicConfig::ethereum(&Clock::mainnet(), 0.1, 10.0, 5.0);
+    votes.is_timed = true;
+    let mut nodes = [0, 1].map(|_| {
+        let mut node = node_with(14);
+        node.subscribe(VOTES, votes, 0);
+        for i in 0..14 {
+            let rpc = follow(&[VOTES.to_vec()], true);
+            node.receive(&peer(i), &rpc, &Simple, 0).unwrap();
+        }
+        (node, unpacked())
+    });
+    let mut numbers = Numbers(3);
+    let mut now = 0;
+    let mut seen = [0; 3];
+    let mut last = 0u32;
+    for round in 0..30_000u32 {
+        now += numbers.below(60) as u64;
+        let by = numbers.below(14);
+        // The next message or one of the last forty, each of which has a verdict of its own.
+        let name = match round % 20 {
+            0 => last + 1,
+            _ => last.saturating_sub(numbers.below(40) as u32),
+        };
+        let topic = [TOPIC, VOTES][name as usize % 2];
+        // The bad ones come late, as no peer has a good score after them.
+        let verdict = match name {
+            1200.. if name % 40 == 0 => Verdict::Reject,
+            _ if name % 7 == 0 => Verdict::Ignore,
+            _ => Verdict::Accept,
+        };
+        last = last.max(name);
+        let what = numbers.below(20);
+        // The next message of the first topic, or rarely one that comes too late.
+        let next = last + 2 - last % 2;
+        let promised = next + 10 * (numbers.below(30) == 0) as u32;
+        let mut said = Vec::new();
+        for (i, (node, rules)) in nodes.iter_mut().enumerate() {
+            let way = i as u8 * (1 + by as u8);
+            let rpc = message_on(topic, &packed(way, 100, name));
+            node.receive(&peer(by), &rpc, rules, now).unwrap();
+            if what == 0 {
+                let mut id = [0; 20];
+                id[..4].copy_from_slice(&promised.to_le_bytes());
+                id[19] = TOPIC.len() as u8;
+                node.receive(&peer(by), &named(1, &[&id]), rules, now)
+                    .unwrap();
+            }
+            if what < 4 {
+                for id in messages(node) {
+                    node.report(&id, verdict, now);
+                }
+            }
+            if round % 25 == 0 {
+                node.heartbeat(now);
+            }
+            let mut scores = [0.0; 14];
+            for (p, score) in scores.iter_mut().enumerate() {
+                *score = node.score(&peer(p), now).unwrap();
+                seen[0] += (*score < 0.0) as usize;
+                seen[1] += (*score > 0.0) as usize;
+            }
+            // What they pass on may be packed in another way, too.
+            let rpcs = node.take_rpcs();
+            let rpcs: Vec<_> = rpcs.iter().map(|(id, rpc)| (*id, rpc.len())).collect();
+            said.push((rpcs, scores));
+        }
+        assert!(said[0] == said[1], "{round}");
+        seen[2] += said[0].0.len();
+    }
+    // It wasn't all the same for want of anything to tell.
+    assert!(seen.iter().all(|count| *count > 1000), "{seen:?}");
+    let [few, many] = nodes.map(|(_, rules)| rules.0.get());
+    assert!(few <= 1500 && many > 10_000, "{few} {many}");
+}
+
+const MIB: usize = 1 << 20;
+
+/// Has a peer send different messages of no use from number `first` on, and gives how many of
+/// them were unpacked.
+fn send_useless(node: &mut Gossipsub, by: usize, first: u32, count: u32, size: usize) -> usize {
+    send_useless_at(node, by, first, count, size, 0)
+}
+
+fn send_useless_at(
+    node: &mut Gossipsub,
+    by: usize,
+    first: u32,
+    count: u32,
+    size: usize,
+    now: u64,
+) -> usize {
+    let rules = unpacked();
+    for name in first..first + count {
+        let rpc = message(&packed(0, size, name));
+        node.receive(&peer(by), &rpc, &rules, now).unwrap();
+        for id in messages(node) {
+            node.report(&id, Verdict::Ignore, now);
+        }
+    }
+    rules.0.get()
+}
+
+/// Whether something new of a peer is unpacked.
+fn is_heard(node: &mut Gossipsub, by: usize, name: u32) -> bool {
+    let rules = unpacked();
+    let rpc = message(&packed(0, 1000, name));
+    node.receive(&peer(by), &rpc, &rules, 0).unwrap();
+    for id in messages(node) {
+        node.report(&id, Verdict::Accept, 0);
+    }
+    rules.0.get() == 1
+}
+
+/// Whoever sends too much without use isn't heard for a time, and the others are.
+#[test]
+fn what_is_of_no_use_has_a_limit() {
+    let mut node = node_with_votes(20, config());
+    // Up to 128 MiB, and what goes just beyond that.
+    let size = 10 * MIB;
+    assert_eq!(send_useless(&mut node, 0, 0, 1000, size), 13);
+    assert!(!is_heard(&mut node, 0, 1000));
+    assert!(is_heard(&mut node, 1, 1000));
+    // An exact copy of its still counts, here of something bad.
+    let rules = unpacked();
+    let bad = message(&packed(0, 1000, 2000));
+    node.receive(&peer(1), &bad, &rules, 0).unwrap();
+    let id = messages(&mut node)[0];
+    node.report(&id, Verdict::Reject, 0);
+    assert!(node.score(&peer(0), 0) >= Some(0.0));
+    node.receive(&peer(0), &bad, &rules, 0).unwrap();
+    assert_eq!(rules.0.get(), 1);
+    assert!(node.score(&peer(0), 0) < Some(0.0));
+    // Time forgives, a quarter of what it forgives all.
+    let mut count = 0;
+    for beat in 1..=100 {
+        let (now, first) = (700 * beat as u64, 10_000 * beat);
+        node.heartbeat(now);
+        count += send_useless_at(&mut node, 0, first, 100, size, now);
+    }
+    assert!((54..=58).contains(&count), "{count}");
+}
+
+/// Copies that were packed in another way are of no use either.
+#[test]
+fn copies_in_other_bytes_have_a_limit() {
+    let (mut node, rules) = (node_with_votes(20, config()), unpacked());
+    for way in 0..200 {
+        let rpc = message(&packed(way, 10 * MIB, 1));
+        node.receive(&peer(0), &rpc, &rules, 0).unwrap();
+        for id in messages(&mut node) {
+            node.report(&id, Verdict::Accept, 0);
+        }
+    }
+    // The first one was of use.
+    assert_eq!(rules.0.get(), 14);
+    assert!(!is_heard(&mut node, 0, 1000) && is_heard(&mut node, 1, 1000));
+}
+
+/// Bad messages count like those that are ignored, and each counts for more than its bytes.
+#[test]
+fn small_and_bad_messages_have_a_limit() {
+    for verdict in [Verdict::Ignore, Verdict::Reject] {
+        // The score doesn't stop the peer here.
+        let mut config = config();
+        config.scores.graylist_threshold = f64::MIN;
+        let (mut node, rules) = (node_with_votes(20, config), unpacked());
+        for name in 0..200_000 {
+            let rpc = message(&packed(0, 0, name));
+            node.receive(&peer(0), &rpc, &rules, 0).unwrap();
+            for id in messages(&mut node) {
+                node.report(&id, verdict, 0);
+            }
+        }
+        assert_eq!(rules.0.get(), 128 * 1024 + 1);
+    }
+}
+
+/// Many peers together have the same limit, and then a little each. A peer that sends what is
+/// good is heard all the time.
+#[test]
+fn all_together_have_a_limit() {
+    let mut node = node_with_votes(101, config());
+    let mut count = 0;
+    for by in 0..100 {
+        count += send_useless(&mut node, by, 1000 * by as u32, 100, MIB);
+    }
+    // 128 of the first two, and five of each other one.
+    assert!((128 + 98 * 4..=128 + 98 * 5).contains(&count), "{count}");
+    let mut count = 0;
+    for beat in 1..=100 {
+        let now = 700 * beat as u64;
+        node.heartbeat(now);
+        for by in 0..100 {
+            let first = 1_000_000 * beat + 1000 * by as u32;
+            count += send_useless_at(&mut node, by, first, 10, MIB, now);
+        }
+        assert!(is_heard(&mut node, 100, 200_000_000 + beat));
+    }
+    // 32 MiB in a second for 70 seconds, and a hundred may have been just below the line.
+    assert!((1900..=2400).contains(&count), "{count}");
+}
+
+/// What still waits for its verdict counts too, once the limit is reached.
+#[test]
+fn what_waits_may_be_of_no_use() {
+    let mut node = node_with_votes(20, config());
+    assert_eq!(send_useless(&mut node, 0, 0, 100, 10 * MIB), 13);
+    let rules = unpacked();
+    for name in 1000..1100 {
+        let rpc = message(&packed(0, MIB, name));
+        node.receive(&peer(1), &rpc, &rules, 0).unwrap();
+    }
+    assert_eq!(rules.0.get(), 4);
+    let found = messages(&mut node);
+    assert_eq!(found.len(), 4);
+    for id in found {
+        node.report(&id, Verdict::Accept, 0);
+    }
+    assert!(is_heard(&mut node, 1, 2000));
+}
+
+/// A peer that comes back, or another one from the same address, goes on where it was.
+#[test]
+fn a_new_start_changes_nothing() {
+    let network = |last: u8| {
+        let mut ip = vec![0x20, 1, 0xd, 0xb8, 0, 0, 0, 1];
+        ip.extend_from_slice(&[last; 8]);
+        ip
+    };
+    // The address of a peer, and that of another one that counts as the same, if any does.
+    for (ip, same) in [
+        (vec![], None),
+        (vec![1, 2, 3, 4], Some(vec![1, 2, 3, 4])),
+        (network(1), Some(network(2))),
+    ] {
+        for leaves_early in [false, true] {
+            let mut node = node_with_votes(20, config());
+            node.connect(&peer(50), Version::V12, true, &ip, 0);
+            if leaves_early {
+                // Before any verdict, and there is room for 64 MiB of one peer. So it takes
+                // two more rounds to reach the limit.
+                let rules = unpacked();
+                for round in 0..3 {
+                    for name in 0..10 {
+                        let rpc = message(&packed(0, 10 * MIB, 100 * round + name));
+                        node.receive(&peer(50), &rpc, &rules, 0).unwrap();
+                    }
+                    node.disconnect(&peer(50), 0);
+                    for id in messages(&mut node) {
+                        node.report(&id, Verdict::Ignore, 0);
+                    }
+                    node.connect(&peer(50), Version::V12, true, &ip, 0);
+                }
+                assert!((13..=18).contains(&rules.0.get()));
+            } else {
+                assert_eq!(send_useless(&mut node, 50, 0, 100, 10 * MIB), 13);
+                node.disconnect(&peer(50), 0);
+                node.connect(&peer(50), Version::V12, true, &ip, 0);
+            }
+            assert!(!is_heard(&mut node, 50, 1000));
+            node.connect(&peer(51), Version::V12, true, &[9, 9, 9, 9], 0);
+            assert!(is_heard(&mut node, 51, 1001));
+            if let Some(same) = same.clone() {
+                node.connect(&peer(52), Version::V12, true, &same, 0);
+                assert!(!is_heard(&mut node, 52, 1002));
+                let mut other = same;
+                other[3] ^= 1;
+                node.connect(&peer(53), Version::V12, true, &other, 0);
+                assert!(is_heard(&mut node, 53, 1003));
+            }
+        }
+    }
+}
+
+/// Nobody is asked for a message that wouldn't be looked at, and a peer isn't blamed for one
+/// that it has sent, but that nobody has looked at.
+#[test]
+fn promises_of_those_who_wait() {
+    // Whether the message comes, and whether the peer has to wait when it does.
+    for (comes, waits) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (mut node, rules) = (node_with_votes(6, config()), unpacked());
+        let mut now = 0;
+        for round in 0..20u32 {
+            now += 60_000;
+            node.heartbeat(now);
+            node.take_rpcs();
+            let mut id = [0; 20];
+            id[..4].copy_from_slice(&round.to_le_bytes());
+            id[19] = TOPIC.len() as u8;
+            let ihave = named(1, &[&id]);
+            node.receive(&peer(0), &ihave, &rules, now).unwrap();
+            assert_eq!(heard(&mut node, &peer(0)), [Said::Iwant(vec![id.to_vec()])]);
+            if waits {
+                let first = 1000 * (round + 1);
+                assert!(send_useless_at(&mut node, 0, first, 100, 10 * MIB, now + 10) < 100);
+                node.receive(&peer(0), &ihave, &rules, now + 20).unwrap();
+                assert!(heard(&mut node, &peer(0)).is_empty());
+                node.receive(&peer(1), &ihave, &rules, now + 20).unwrap();
+                assert_eq!(heard(&mut node, &peer(1)).len(), 1);
+            }
+            if comes {
+                let rpc = message(&packed(0, 1000, round));
+                node.receive(&peer(0), &rpc, &rules, now + 30).unwrap();
+            }
+            // What was sent before the promise doesn't excuse anybody.
+            node.heartbeat(now + 5000);
+        }
+        let is_good = node.score(&peer(0), now) >= Some(0.0);
+        assert_eq!(is_good, comes || waits, "{comes} {waits}");
+        // The other one has never sent it.
+        assert_eq!(node.score(&peer(1), now) < Some(0.0), waits);
+    }
+}
+
+/// Who had to wait once has to keep later promises as before.
+#[test]
+fn waiting_excuses_nothing_later() {
+    let (mut node, rules) = (node_with_votes(6, config()), unpacked());
+    assert!(send_useless(&mut node, 0, 0, 100, 10 * MIB) < 100);
+    for round in 0..20u8 {
+        let now = 60_000 * (1 + round as u64);
+        node.heartbeat(now);
+        let ihave = named(1, &[&[100 + round; 20]]);
+        node.receive(&peer(0), &ihave, &rules, now).unwrap();
+        node.heartbeat(now + 3500);
+    }
+    assert!(node.score(&peer(0), 1_300_000) < Some(0.0));
+}
+
+/// What there is no room for isn't unpacked, and nobody is blamed for not sending it.
+#[test]
+fn what_has_no_room_is_not_unpacked() {
+    let mut small = config();
+    small.most_pending_bytes = 4000;
+    let (mut node, rules) = (node_with_votes(4, small), unpacked());
+    for round in 0..20 {
+        let now = 60_000 * (1 + round as u64);
+        let mut id = [0; 20];
+        id[..4].copy_from_slice(&u32::to_le_bytes(round));
+        id[19] = TOPIC.len() as u8;
+        node.receive(&peer(0), &named(1, &[&id]), &rules, now)
+            .unwrap();
+        let data = message(&packed(0, 1001, round));
+        node.receive(&peer(0), &data, &rules, now).unwrap();
+        node.heartbeat(now + 3500);
+    }
+    assert_eq!((rules.0.get(), messages(&mut node).len()), (0, 0));
+    assert!(node.score(&peer(0), 1_300_000) >= Some(0.0));
+    let data = message(&packed(0, 1000, 0));
+    node.receive(&peer(0), &data, &rules, 1_300_000).unwrap();
+    assert_eq!((rules.0.get(), messages(&mut node).len()), (1, 1));
+}
+
+/// All that a slot can bring, each message once: how many milliseconds after the slot's start
+/// it comes, the size that `Rules::size` gives, and how many there are.
+const SLOT: [(u64, usize, u32); 5] = [
+    // A block and a payload.
+    (0, 2 * MIB, 2),
+    // 128 columns with 48 cells each, packed and unpacked.
+    (0, 2 * 100 * 1024, 128),
+    // The votes of a slot's part of a million validators, and the messages of the sync
+    // committee.
+    (4200, 500, 31_250),
+    (4200, 400, 1024),
+    // The aggregates.
+    (8400, 1000, 1024),
+];
+
+/// A node that has no use for anything, because its clock or its execution client is behind,
+/// still looks at all that honest peers send, slot after slot: even if it all comes at once
+/// and first from one of them, and three times as much if it comes in its time from many.
+#[test]
+fn honest_peers_are_far_from_the_limit() {
+    for (peers, times, is_late) in [(1, 1, true), (60, 1, true), (60, 3, false)] {
+        let (mut node, rules) = (node_with_votes(peers, config()), unpacked());
+        let (mut name, mut now) = (0, 0);
+        for _ in 0..10 {
+            for beat in 0..18 {
+                for (time, size, count) in SLOT {
+                    let time = if is_late { 8400 } else { time };
+                    if time != 700 * beat {
+                        continue;
+                    }
+                    for _ in 0..count * times {
+                        let rpc = message(&packed(0, size, name));
+                        let by = name as usize % peers;
+                        node.receive(&peer(by), &rpc, &rules, now).unwrap();
+                        for id in messages(&mut node) {
+                            node.report(&id, Verdict::Ignore, now);
+                        }
+                        name += 1;
+                    }
+                }
+                node.heartbeat(now);
+                now += 700;
+            }
+        }
+        assert_eq!(rules.0.get(), name as usize, "{peers} {times}");
+    }
+}
+
+/// The names of texts, as OpenSSL gives them: `openssl mac -macopt hexkey:000102..0f -macopt
+/// c-rounds:1 -macopt d-rounds:3 -macopt size:16 SIPHASH` for the bytes 0, 1, 2 and so on.
+#[test]
+fn quick_names() {
+    let quick = Quick::with_key((0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908));
+    let text: Vec<u8> = (0..63).collect();
+    for (length, first, second) in [
+        (0, 0xe77e_bcb2_2788_a5be_u64, 0xfd62_db6a_dd30_3001_u64),
+        (1, 0xfc6f_3704_60d3_eda8, 0x5e05_73cc_2b2f_f063),
+        (7, 0x1084_b923_f2aa_e0c3, 0xa62f_2ec8_0848_ab77),
+        (8, 0xaa12_fee1_d5e3_dab4, 0x724f_16ab_35f9_c799),
+        (9, 0x81dd_b804_2cf3_3994, 0xf472_0e00_9413_7c42),
+        (15, 0xc17e_5505_b2bd_526c, 0x2921_cdec_1e7e_0109),
+        (16, 0xd0a8_d957_1551_8eeb, 0xb513_b0f8_3d9e_1793),
+        (63, 0x4c58_00e3_4efe_426f, 0x079f_6b0a_a752_60ad),
+    ] {
+        let expected = (first.swap_bytes(), second.swap_bytes());
+        assert_eq!(quick.name(&text[..length]), expected, "{length}");
+    }
+    // Every bit of the seed counts, and so does where a text belongs.
+    let mut names = vec![Quick::new(&[1; 32]).name(b"a")];
+    names.push(Quick::new(&[1; 32]).within(b"b").name(b"a"));
+    names.push(Quick::new(&[1; 32]).within(b"c").name(b"a"));
+    for place in 0..32 {
+        let mut seed = [1; 32];
+        seed[place] = 0;
+        names.push(Quick::new(&seed).name(b"a"));
+    }
+    for (i, name) in names.iter().enumerate() {
+        assert!(!names[..i].contains(name));
+    }
+}
+
+/// The last names are kept, and never more than twice as many.
+#[test]
+fn few_copies_are_kept() {
+    let mut copies = Copies::new();
+    let name = |i: u64| (i, 7);
+    for i in 0..5 * KEPT as u64 / 2 {
+        copies.add(name(i), i);
+        assert!(copies.new.len() + copies.old.len() <= 2 * KEPT);
+    }
+    let last = 5 * KEPT as u64 / 2 - 1;
+    for i in last - KEPT as u64..=last {
+        assert_eq!(copies.get(&name(i)), Some(i));
+    }
+    assert_eq!(copies.get(&name(0)), None);
+    // Those before a place go, new or old.
+    for place in [last - KEPT as u64, last - 5] {
+        copies.forget(place);
+        assert_eq!(
+            (copies.new.len() + copies.old.len()) as u64,
+            last - place + 1
+        );
+        assert_eq!(copies.get(&name(place - 1)), None);
+        assert_eq!(copies.get(&name(place)), Some(place));
+    }
+}
+
+/// So many addresses are remembered, and those that have sent the most stay.
+#[test]
+fn few_addresses_are_kept() {
+    let mut waste = Waste::new(0);
+    let load = |bytes: usize| Load { messages: 0, bytes };
+    let origin = |i: u32| i.to_le_bytes();
+    for i in 0..1000 {
+        waste.add(&origin(i), &load(10 * MIB + i as usize));
+    }
+    // It has sent less than any other, so it isn't noted.
+    waste.add(&origin(5000), &load(5 * MIB));
+    assert!(!waste.has_to_wait(&origin(5000), &load(0), 128 * MIB));
+    assert!(waste.has_to_wait(&origin(0), &load(0), 128 * MIB));
+    // This one takes the place of the one with the least.
+    waste.add(&origin(6000), &load(20 * MIB));
+    assert!(waste.has_to_wait(&origin(6000), &load(0), 128 * MIB));
+    assert!(waste.has_to_wait(&origin(1), &load(0), 128 * MIB));
+    assert!(!waste.has_to_wait(&origin(0), &load(0), 128 * MIB));
+    // The sum is that of those that are kept.
+    let sum = 999 * 10 * MIB + 999 * 1000 / 2 + 20 * MIB;
+    assert!(waste.has_to_wait(&origin(1), &load(sum), sum - 1));
+    assert!(!waste.has_to_wait(&origin(1), &load(sum), sum));
+    // However long nothing was heard, a minute at most is forgiven at once.
+    waste.forgive(u64::MAX, 1000 * MIB);
+    assert!(!waste.has_to_wait(&origin(1), &load(0), 0));
+    waste.add(&origin(1), &load(100 * MIB));
+    waste.forgive(0, 1000 * MIB);
+    waste.forgive(1_000_000, 4 * MIB);
+    assert!(waste.has_to_wait(&origin(1), &load(0), 40 * MIB - 1));
+    assert!(!waste.has_to_wait(&origin(1), &load(0), 40 * MIB));
+}
+
+/// The bytes of a message are forgotten with its record.
+#[test]
+fn copies_go_with_their_records() {
+    let quick = Quick::new(&[1; 32]);
+    let mut records = Records::new(quick);
+    for i in 0..100u8 {
+        let place = Place {
+            number: 1,
+            is_vital: false,
+            bytes: 1,
+        };
+        let record = Record {
+            id: [i; 20],
+            topic: 0,
+            verdict: None,
+            arrived: i as u64,
+            decided: 0,
+            beat: 0,
+            data: vec![i],
+            senders: vec![1],
+            asked: Vec::new(),
+            place,
+        };
+        records.add(record, quick.name(&[i]));
+        records.add_copy(&[i; 20], quick.name(&[i, i]));
+    }
+    assert_eq!(records.copies.new.len(), 200);
+    records.clean(0, 60);
+    assert_eq!(records.copies.new.len(), 80);
+    for i in 0..100u8 {
+        let expected = (i >= 60).then_some([i; 20]);
+        assert_eq!(records.id_of(&quick.name(&[i])), expected);
+        assert_eq!(records.id_of(&quick.name(&[i, i])), expected);
+    }
 }

@@ -33,6 +33,7 @@ Some of that derives from elsewhere, whose terms still hold for it:
 | The rules of all protocols, and the examples in the tests of `multistream` and `p2p_address` | [libp2p's specifications](https://github.com/libp2p/specs) at d017f46 | The repository names none. Only facts and short examples are taken. |
 | Examples of varints, in the tests of `p2p_wire` | [unsigned-varint](https://github.com/multiformats/unsigned-varint) | MIT |
 | The rules of the raw format, in `crates/p2p_snappy` | [google/snappy](https://github.com/google/snappy), `format_description.txt` | BSD-3-Clause |
+| The rules of SipHash, in `crates/gossipsub/src/quick.rs` | [SipHash](https://github.com/veorq/SipHash) at 32d0676. The names in the tests are what OpenSSL 3.0.13 gives. | CC0, MIT or Apache-2.0 |
 | Gossip's parameters and message ids | [Consensus specs](https://github.com/ethereum/consensus-specs) and [devp2p](https://github.com/ethereum/devp2p) at 9a2eb4d | CC0 |
 | 2 handshakes in `tests/vectors/src/noise.rs` | [cacophony](https://github.com/haskell-cryptography/cacophony) and [snow](https://github.com/mcginty/snow), both as in snow's `tests/vectors` | Public domain, and Apache-2.0 or MIT |
 | Vectors of ChaCha20-Poly1305, HMAC, X25519 and ECDSA's nonces, in the tests | RFCs [8439](https://www.rfc-editor.org/rfc/rfc8439), [4231](https://www.rfc-editor.org/rfc/rfc4231), [7748](https://www.rfc-editor.org/rfc/rfc7748) and [6979](https://www.rfc-editor.org/rfc/rfc6979) | The [IETF Trust's terms](https://trustee.ietf.org/license-info/) |

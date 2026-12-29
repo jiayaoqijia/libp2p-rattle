@@ -43,10 +43,12 @@ loop {
 ```
 
 `Gossipsub` works alike: `receive` takes an RPC from a peer, `take_rpcs` has those to send,
-and `heartbeat` wants to be called every 700 ms. Two things are up to you, through the trait
-`Rules`: a message's id, and which topics exist. Each new message comes as an event, and
-waits until you `report` whether it is valid. Only valid ones are passed on.
-[`bin/peer`](bin/peer) shows all of it together, for Ethereum's topics.
+and `heartbeat` wants to be called every 700 ms. Three things are up to you, through the trait
+`Rules`: a message's id, how many bytes it takes once it is unpacked, and which topics exist.
+The same bytes are unpacked only once, however many peers send them, and there is a limit to
+what they send without use. Each new message comes as an event, and waits until you `report`
+whether it is valid. Only valid ones are passed on. [`bin/peer`](bin/peer) shows all of it
+together, for Ethereum's topics.
 
 ## Try it
 
@@ -77,7 +79,8 @@ The second one stops if a proof fails. [CONTRIBUTING.md](CONTRIBUTING.md) has mo
   they leave a mesh are ignored.
 - Time limits and limits on connections. The caller has the clock and the sockets, so it has
   to close a connection that takes too long or that is one too many.
-- Speed was never measured beyond [this](docs/TESTS.md#a-private-network).
+- Speed was never measured beyond [this](docs/TESTS.md#copies) and
+  [this](docs/TESTS.md#a-private-network).
 
 [docs/DESIGN.md](docs/DESIGN.md) says why things are as they are, and which client taught
 us what.

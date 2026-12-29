@@ -1,6 +1,7 @@
 // The messages that were seen: whether they are good, who sent them, and for a few
 // heartbeats their data.
 
+use crate::waiting::Waiting;
 use p2p_sha256::sha256;
 use p2p_table::Table;
 
@@ -34,6 +35,17 @@ pub struct Record {
     pub senders: Vec<u64>,
     /// Who has asked for it, and how often.
     pub asked: Vec<(u64, u32)>,
+    /// What it takes of the room for messages that wait, while it does.
+    pub place: Place,
+}
+
+/// What a message that waits for a verdict takes up: which peer had it first, whether its
+/// topic is vital, and how many bytes it has.
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub number: u64,
+    pub is_vital: bool,
+    pub bytes: usize,
 }
 
 /// A key for a table whose keys others choose: they can't tell which share a place.
@@ -57,8 +69,8 @@ pub struct Records {
     list: Vec<Record>,
     /// Those whose data is kept, as places like those in the table.
     fresh: Vec<u64>,
-    /// How many wait for a verdict.
-    pending: usize,
+    /// Those that wait for a verdict.
+    pub waiting: Waiting,
 }
 
 impl Records {
@@ -69,7 +81,7 @@ impl Records {
             dropped: 0,
             list: Vec::new(),
             fresh: Vec::new(),
-            pending: 0,
+            waiting: Waiting::new(),
         }
     }
 
@@ -96,7 +108,9 @@ impl Records {
         if self.get(id)?.verdict.is_some() {
             return None;
         }
-        self.pending = self.pending.saturating_sub(1);
+        let place = self.get(id)?.place;
+        self.waiting
+            .remove(place.number, place.is_vital, place.bytes);
         let record = self.get(id)?;
         record.verdict = Some(verdict);
         Some(record)
@@ -107,7 +121,8 @@ impl Records {
         let place = self.dropped.saturating_add(self.list.len() as u64);
         self.places.insert(self.key(&record.id), place);
         if record.verdict.is_none() {
-            self.pending = self.pending.saturating_add(1);
+            let place = record.place;
+            self.waiting.add(place.number, place.is_vital, place.bytes);
         }
         self.list.push(record);
         self.fresh.push(place);
@@ -135,7 +150,7 @@ impl Records {
     pub fn clean(&mut self, from: u64, expired: u64) {
         let fresh = std::mem::take(&mut self.fresh);
         let mut kept = Vec::new();
-        let mut given_up = 0usize;
+        let mut given_up = Vec::new();
         for place in fresh {
             let Some(record) = self.at(place) else {
                 continue;
@@ -143,7 +158,9 @@ impl Records {
             let keeps = match record.verdict {
                 None => {
                     let keeps = record.arrived >= expired;
-                    given_up = given_up.saturating_add(!keeps as usize);
+                    if !keeps {
+                        given_up.push(record.place);
+                    }
                     keeps
                 }
                 Some(Verdict::Accept) => record.beat >= from,
@@ -160,7 +177,10 @@ impl Records {
             }
         }
         self.fresh = kept;
-        self.pending = self.pending.saturating_sub(given_up);
+        for place in given_up {
+            self.waiting
+                .remove(place.number, place.is_vital, place.bytes);
+        }
         let mut old = 0usize;
         for record in &self.list {
             if record.arrived >= expired {
@@ -182,11 +202,6 @@ impl Records {
             let dropped = self.dropped;
             self.places.retain(|_, place| *place >= dropped);
         }
-    }
-
-    /// How many messages wait for a verdict.
-    pub fn pending(&self) -> usize {
-        self.pending
     }
 
     /// Marks the topics that records refer to.

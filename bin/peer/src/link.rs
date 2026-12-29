@@ -22,7 +22,7 @@ const MOST_WAITING: usize = 32 * 1024 * 1024;
 
 /// What a stream is for.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Role {
+pub enum Role {
     /// The other side's RPCs, and this side's.
     GossipIn,
     GossipOut,
@@ -34,11 +34,11 @@ enum Role {
     Status,
 }
 
-struct Stream {
+pub struct Stream {
     id: u32,
     role: Role,
     protocol: Vec<u8>,
-    input: Vec<u8>,
+    pub input: Vec<u8>,
 }
 
 /// What the program has to know of a connection.
@@ -65,8 +65,11 @@ pub struct Link {
     pub peer: Option<PeerId>,
     agent: Vec<u8>,
     key: SecretKey,
-    streams: Vec<Stream>,
-    output: Vec<u8>,
+    pub streams: Vec<Stream>,
+    /// What waits for the socket, after `sent` bytes that it has taken. Those are dropped
+    /// only once they are more than half, since that moves all the others.
+    pub output: Vec<u8>,
+    sent: usize,
     gossips: bool,
     /// The digest of the fork that this side has told the other.
     pub digest: Option<[u8; 4]>,
@@ -120,6 +123,7 @@ impl Link {
             key: *key,
             streams: Vec::new(),
             output: Vec::new(),
+            sent: 0,
             gossips: false,
             digest: None,
             status: None,
@@ -149,13 +153,16 @@ impl Link {
         if self.output.is_empty() {
             return false;
         }
-        match self.socket.write(&self.output) {
+        let rest = self.output.get(self.sent..).unwrap_or(&[]);
+        match self.socket.write(rest) {
             Ok(0) => self.fail("the connection takes no more bytes"),
             Ok(size) => {
-                self.output = match self.output.get(size..) {
-                    Some(rest) => rest.to_vec(),
-                    None => Vec::new(),
-                };
+                self.sent = self.sent.saturating_add(size);
+                if self.sent > self.output.len() / 2 {
+                    let sent = self.sent.min(self.output.len());
+                    self.output = self.output.split_off(sent);
+                    self.sent = 0;
+                }
                 return true;
             }
             Err(error) => {
@@ -164,7 +171,7 @@ impl Link {
                 }
             }
         }
-        if self.output.len() > MOST_WAITING {
+        if self.output.len().saturating_sub(self.sent) > MOST_WAITING {
             self.fail("the other side is too slow");
         }
         false
@@ -355,7 +362,12 @@ impl Link {
                     }
                 }
             }
-            stream.input = rest.to_vec();
+            // A long message comes in many parts, so it isn't moved for each of them.
+            stream.input = if rest.len() < input.len() {
+                rest.to_vec()
+            } else {
+                input
+            };
         }
         if is_bad {
             self.fail("a message is too long");

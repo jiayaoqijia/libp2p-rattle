@@ -6,6 +6,7 @@ use p2p_address::PeerId;
 use p2p_wire::{Field, next_field, put_bytes, put_number};
 
 const TOPIC: &[u8] = b"/eth2/01020304/beacon_block/ssz_snappy";
+const VOTES: &[u8] = b"/eth2/01020304/beacon_attestation_1/ssz_snappy";
 
 /// A network whose messages are named by their first 20 bytes.
 struct Simple;
@@ -21,6 +22,10 @@ impl Rules for Simple {
 
     fn is_topic(&self, topic: &[u8]) -> bool {
         topic.starts_with(b"/eth2/")
+    }
+
+    fn size(&self, _: &[u8], data: &[u8]) -> usize {
+        data.len()
     }
 }
 
@@ -171,9 +176,13 @@ fn with_ids(number: u32, ids: &[&[u8]]) -> Vec<u8> {
 }
 
 fn message(data: &[u8]) -> Vec<u8> {
+    message_on(TOPIC, data)
+}
+
+fn message_on(topic: &[u8], data: &[u8]) -> Vec<u8> {
     let mut inner = Vec::new();
     put_bytes(&mut inner, 2, data);
-    put_bytes(&mut inner, 4, TOPIC);
+    put_bytes(&mut inner, 4, topic);
     let mut out = Vec::new();
     put_bytes(&mut out, 2, &inner);
     out
@@ -366,6 +375,225 @@ fn a_promise_of_what_this_side_publishes() {
         node.heartbeat(now + 3500);
     }
     assert!(node.score(&id, 90_000) >= Some(0.0));
+}
+
+/// A node that follows votes too, with `count` peers.
+fn node_with_votes(count: usize, config: Config) -> Gossipsub {
+    let mut node = Gossipsub::new(config, &[1; 32], 0);
+    node.subscribe(TOPIC, block_topic(), 0);
+    let votes = TopicConfig::ethereum(&Clock::mainnet(), 0.1, 10.0, 5.0);
+    node.subscribe(VOTES, votes, 0);
+    for i in 0..count {
+        node.connect(&peer(i), Version::V12, true, &[], 0);
+    }
+    node
+}
+
+/// Has a peer send new messages of so many bytes, and gives how many of them came through.
+/// Their ids start with `first`.
+fn send_many(
+    node: &mut Gossipsub,
+    by: usize,
+    topic: &[u8],
+    first: u32,
+    count: u32,
+    size: usize,
+) -> usize {
+    for i in first..first + count {
+        let mut data = vec![0; size];
+        data[..4].copy_from_slice(&i.to_le_bytes());
+        node.receive(&peer(by), &message_on(topic, &data), &Simple, 0)
+            .unwrap();
+    }
+    messages(node).len()
+}
+
+/// One peer can't take the room of the others, whatever it sends. What it takes is free again
+/// with the verdicts, or once nobody gives any.
+#[test]
+fn each_peer_has_a_share() {
+    for topic in [TOPIC, VOTES] {
+        let spare = if topic == TOPIC { 1024 } else { 768 };
+        let mut node = node_with_votes(6, config());
+        assert_eq!(send_many(&mut node, 0, topic, 0, 2000, 30), spare);
+        assert_eq!(send_many(&mut node, 0, topic, 2000, 10, 30), 0);
+        // Blocks of the same peer have room yet, if it has sent votes.
+        let more = send_many(&mut node, 0, TOPIC, 5000, 2000, 30);
+        assert_eq!(more, 1024 - spare);
+        assert_eq!(send_many(&mut node, 1, topic, 10_000, 500, 30), 500);
+        // Those of another peer make no room for this one, but its own do.
+        let id = |i: u32| {
+            let mut id = [0; 20];
+            id[..4].copy_from_slice(&i.to_le_bytes());
+            id
+        };
+        for i in 10_000..10_500 {
+            node.report(&id(i), Verdict::Ignore, 0);
+        }
+        assert_eq!(send_many(&mut node, 0, topic, 20_000, 10, 30), 0);
+        for (i, verdict) in [Verdict::Accept, Verdict::Ignore, Verdict::Reject]
+            .into_iter()
+            .enumerate()
+        {
+            node.report(&id(i as u32), verdict, 0);
+            // A second verdict counts for nothing.
+            node.report(&id(i as u32), verdict, 0);
+        }
+        assert_eq!(send_many(&mut node, 0, topic, 30_000, 10, 30), 3);
+        // All of these are given up.
+        node.heartbeat(768_001);
+        for i in 0..2000u32 {
+            let mut data = [0; 30];
+            data[..4].copy_from_slice(&(40_000 + i).to_le_bytes());
+            node.receive(&peer(0), &message_on(topic, &data), &Simple, 768_001)
+                .unwrap();
+        }
+        assert_eq!(messages(&mut node).len(), spare);
+    }
+}
+
+/// With fewer than four peers nothing is kept for others who aren't there.
+#[test]
+fn few_peers_share_all_of_the_room() {
+    for (count, places) in [(1, 4096), (2, 2048), (3, 1365), (4, 1024), (100, 1024)] {
+        let mut node = node_with_votes(count, config());
+        assert_eq!(send_many(&mut node, 0, TOPIC, 0, 5000, 30), places);
+        // One that has left isn't there either, though its bad score is kept.
+        if count == 4 {
+            let mut inner = Vec::new();
+            put_bytes(&mut inner, 2, &[1; 30]);
+            put_bytes(&mut inner, 4, TOPIC);
+            put_bytes(&mut inner, 5, b"signature");
+            let mut signed = Vec::new();
+            put_bytes(&mut signed, 2, &inner);
+            node.receive(&peer(3), &signed, &Simple, 0).unwrap();
+            node.disconnect(&peer(3), 0);
+            let more = send_many(&mut node, 0, TOPIC, 5000, 5000, 30);
+            assert_eq!(more, 1365 - 1024);
+        }
+    }
+}
+
+/// Votes of any number of peers leave room for blocks.
+#[test]
+fn blocks_have_room_of_their_own() {
+    let mut node = node_with_votes(20, config());
+    let mut votes = 0;
+    for i in 0..20 {
+        votes += send_many(&mut node, i, VOTES, 10_000 * i as u32, 700, 30);
+    }
+    assert_eq!(votes, 3072);
+    let mut blocks = 0;
+    for i in 0..20 {
+        blocks += send_many(&mut node, i, TOPIC, 1_000_000 * (1 + i as u32), 100, 30);
+    }
+    assert_eq!(blocks, 1024);
+}
+
+/// The same for the bytes, of which votes can't have more than half.
+#[test]
+fn bytes_have_shares_too() {
+    let mut small = config();
+    small.most_pending_bytes = 80_000;
+    let mut node = node_with_votes(20, small);
+    // A quarter for each peer, and half of that for its votes.
+    assert_eq!(send_many(&mut node, 0, VOTES, 0, 30, 1000), 10);
+    assert_eq!(send_many(&mut node, 0, TOPIC, 100, 30, 1000), 10);
+    let mut votes = 10;
+    for i in 1..20 {
+        votes += send_many(&mut node, i, VOTES, 1000 * i as u32, 30, 1000);
+    }
+    assert_eq!(votes, 40);
+    let mut blocks = 10;
+    for i in 1..20 {
+        blocks += send_many(&mut node, i, TOPIC, 100_000 * i as u32, 30, 1000);
+    }
+    assert_eq!(blocks, 40);
+    // One that has just room, and one that has a byte too many.
+    let mut node = node_with_votes(20, small);
+    assert_eq!(send_many(&mut node, 0, TOPIC, 0, 1, 20_001), 0);
+    assert_eq!(send_many(&mut node, 0, TOPIC, 0, 1, 20_000), 1);
+}
+
+/// What had no room can come again, from the same peer or from another one. Nobody is asked
+/// for it before there is room, and nobody is told not to send it.
+#[test]
+fn what_had_no_room_was_not_seen() {
+    let mut node = node_with_votes(6, config());
+    assert_eq!(send_many(&mut node, 0, TOPIC, 0, 1025, 2000), 1024);
+    let mut late = vec![0; 2000];
+    late[..4].copy_from_slice(&1024u32.to_le_bytes());
+    let mut id = [0; 20];
+    id.copy_from_slice(&late[..20]);
+    for i in 0..6 {
+        let said = heard(&mut node, &peer(i));
+        let is_refused = said.iter().any(|said| match said {
+            Said::Idontwant(ids) => ids.contains(&id.to_vec()),
+            _ => false,
+        });
+        assert!(!is_refused);
+    }
+    let ihave = named(1, &[&id]);
+    node.receive(&peer(0), &ihave, &Simple, 0).unwrap();
+    assert!(heard(&mut node, &peer(0)).is_empty());
+    node.receive(&peer(1), &ihave, &Simple, 0).unwrap();
+    assert_eq!(heard(&mut node, &peer(1)), [Said::Iwant(vec![id.to_vec()])]);
+    node.receive(&peer(1), &message(&late), &Simple, 0).unwrap();
+    assert_eq!(messages(&mut node), [id]);
+    // Now it was seen.
+    node.receive(&peer(2), &message(&late), &Simple, 0).unwrap();
+    assert!(messages(&mut node).is_empty());
+}
+
+/// Whoever was asked for a message of a topic that this side has left since then can't keep
+/// the promise, and loses nothing, whether the message comes or not.
+#[test]
+fn promises_end_with_the_topic() {
+    for comes in [true, false] {
+        for leaves in [true, false] {
+            let mut node = node_with(1);
+            let id = peer(0);
+            node.take_rpcs();
+            for i in 0..20u8 {
+                let now = 5000 + 10_000 * i as u64;
+                let ihave = named(1, &[&[100 + i; 20]]);
+                node.receive(&id, &ihave, &Simple, now).unwrap();
+                assert!(matches!(heard(&mut node, &id)[..], [Said::Iwant(_)]));
+                if leaves {
+                    node.unsubscribe(TOPIC, now);
+                }
+                if comes {
+                    let late = message(&[100 + i; 30]);
+                    node.receive(&id, &late, &Simple, now + 100).unwrap();
+                }
+                node.heartbeat(now + 3500);
+                if leaves {
+                    node.subscribe(TOPIC, block_topic(), now + 4000);
+                }
+                node.take_rpcs();
+            }
+            let is_good = node.score(&id, 210_000) >= Some(0.0);
+            assert_eq!(is_good, comes || leaves, "{comes} {leaves}");
+        }
+    }
+}
+
+/// Only the promises of that topic end.
+#[test]
+fn promises_of_other_topics_stay() {
+    let mut node = node_with_votes(1, config());
+    let id = peer(0);
+    for i in 0..20u8 {
+        let now = 5000 + 10_000 * i as u64;
+        let ihave = named(1, &[&[100 + i; 20]]);
+        node.receive(&id, &ihave, &Simple, now).unwrap();
+        node.unsubscribe(VOTES, now);
+        node.heartbeat(now + 3500);
+        let votes = TopicConfig::ethereum(&Clock::mainnet(), 0.1, 10.0, 5.0);
+        node.subscribe(VOTES, votes, now + 4000);
+        node.take_rpcs();
+    }
+    assert!(node.score(&id, 210_000) < Some(0.0));
 }
 
 #[test]
@@ -1093,6 +1321,10 @@ impl Rules for Open {
 
     fn is_topic(&self, _: &[u8]) -> bool {
         true
+    }
+
+    fn size(&self, _: &[u8], data: &[u8]) -> usize {
+        data.len()
     }
 }
 

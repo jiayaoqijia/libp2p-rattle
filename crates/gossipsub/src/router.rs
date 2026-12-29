@@ -7,9 +7,10 @@
 use crate::config::{Config, TopicConfig};
 use crate::peer::{Peer, Version};
 use crate::random::Random;
-use crate::records::{MessageId, Record, Records, Verdict, secret_key};
+use crate::records::{MessageId, Place, Record, Records, Verdict, secret_key};
 use crate::score::{shrink, surplus};
 use crate::timing::Timing;
+use crate::waiting::Load;
 use p2p_address::PeerId;
 use p2p_table::Table;
 use p2p_wire::{BadMessage, Field, next_field};
@@ -20,6 +21,9 @@ pub trait Rules {
     fn message_id(&self, topic: &[u8], data: &[u8]) -> MessageId;
     /// Whether a topic exists. What peers say of others isn't kept.
     fn is_topic(&self, topic: &[u8]) -> bool;
+    /// How many bytes a message takes until its verdict, with what the user makes of it. It
+    /// counts for `most_pending_bytes`.
+    fn size(&self, topic: &[u8], data: &[u8]) -> usize;
 }
 
 /// What the user of the library has to know.
@@ -85,6 +89,14 @@ impl Topic {
     }
 }
 
+/// A message that a peer says it has, and that it was asked for.
+struct Promise {
+    number: u64,
+    topic: usize,
+    id: MessageId,
+    until: u64,
+}
+
 pub struct Gossipsub {
     config: Config,
     random: Random,
@@ -94,8 +106,7 @@ pub struct Gossipsub {
     secret: [u8; 32],
     peers: Vec<Peer>,
     records: Records,
-    /// Who has promised which message until when.
-    promises: Vec<(u64, MessageId, u64)>,
+    promises: Vec<Promise>,
     timing: Timing,
     events: Vec<Event>,
     /// How many connections and heartbeats there were.
@@ -654,6 +665,14 @@ impl Gossipsub {
         for number in mesh {
             self.prune(place, number, self.config.unsubscribe_backoff, now);
         }
+        // From now on this side doesn't look at messages of the topic, so nobody could keep
+        // a promise.
+        let promises = std::mem::take(&mut self.promises);
+        for promise in promises {
+            if promise.topic != place {
+                self.promises.push(promise);
+            }
+        }
     }
 
     // Messages.
@@ -678,6 +697,12 @@ impl Gossipsub {
             data: data.to_vec(),
             senders: Vec::new(),
             asked: Vec::new(),
+            // It has its verdict, and takes no room.
+            place: Place {
+                number: 0,
+                is_vital: false,
+                bytes: 0,
+            },
         });
         let least = self.config.scores.publish_threshold;
         let good = Gossipsub::numbers(&self.followers(place, least, now));
@@ -799,6 +824,25 @@ impl Gossipsub {
         }
     }
 
+    /// Whether another message may wait for its verdict, if so many bytes of it come first
+    /// from this peer.
+    fn has_room(&self, topic: usize, number: u64, bytes: usize) -> bool {
+        let is_vital = match self.topics.get(topic) {
+            Some(topic) => topic.config.is_vital,
+            None => false,
+        };
+        let mut peers = 0usize;
+        for peer in &self.peers {
+            peers = peers.saturating_add(peer.left.is_none() as usize);
+        }
+        let most = Load {
+            messages: self.config.most_pending,
+            bytes: self.config.most_pending_bytes,
+        };
+        let waiting = &self.records.waiting;
+        waiting.has_room(number, is_vital, bytes, &most, peers)
+    }
+
     fn receive_message<R: Rules>(
         &mut self,
         number: u64,
@@ -827,10 +871,10 @@ impl Gossipsub {
         let Some(place) = self.topic(name) else {
             return Ok(());
         };
-        match self.topics.get(place) {
-            Some(topic) if topic.joined => {}
+        let is_vital = match self.topics.get(place) {
+            Some(topic) if topic.joined => topic.config.is_vital,
             _ => return Ok(()),
-        }
+        };
         if is_signed {
             if let Some(peer) = self.numbered(number) {
                 peer.counters(place).invalid += 1.0;
@@ -845,7 +889,9 @@ impl Gossipsub {
         }
         // Promises are made only for messages that weren't seen, so a copy keeps none.
         self.keep_promise(&id);
-        if self.records.pending() >= self.config.most_pending {
+        // Without room it doesn't count as seen, so that it can come again from any peer.
+        let bytes = rules.size(name, data);
+        if !self.has_room(place, number, bytes) {
             return Ok(());
         }
         self.records.add(Record {
@@ -858,6 +904,11 @@ impl Gossipsub {
             data: data.to_vec(),
             senders: vec![number],
             asked: Vec::new(),
+            place: Place {
+                number,
+                is_vital,
+                bytes,
+            },
         });
         if self.is_timed(place) {
             self.start_timing(place, &id, number, now);
@@ -898,7 +949,7 @@ impl Gossipsub {
         }
         let promises = std::mem::take(&mut self.promises);
         for promise in promises {
-            if promise.1 != *id {
+            if promise.id != *id {
                 self.promises.push(promise);
             }
         }
@@ -1043,13 +1094,7 @@ impl Gossipsub {
     /// Asks for the announced messages that weren't seen yet.
     fn receive_ihave(&mut self, number: u64, message: &[u8], now: u64) -> Result<(), BadMessage> {
         let (name, _) = read_topic(message)?;
-        let is_joined = match self.topic(name) {
-            Some(place) => match self.topics.get(place) {
-                Some(topic) => topic.joined,
-                None => false,
-            },
-            None => false,
-        };
+        let topic = self.topic(name);
         let (most, most_messages) = (self.config.most_ihave_ids, self.config.most_ihave_messages);
         let mut room = 0;
         if let Some(peer) = self.numbered(number) {
@@ -1058,7 +1103,15 @@ impl Gossipsub {
                 room = most.saturating_sub(peer.asked);
             }
         }
-        if !is_joined || room == 0 {
+        let Some(topic) = topic else {
+            return Ok(());
+        };
+        let is_joined = match self.topics.get(topic) {
+            Some(topic) => topic.joined,
+            None => false,
+        };
+        // What has no room now would be dropped again. Peers announce it more than once.
+        if !is_joined || room == 0 || !self.has_room(topic, number, 0) {
             return Ok(());
         }
         let mut wanted: Vec<MessageId> = Vec::new();
@@ -1074,7 +1127,12 @@ impl Gossipsub {
         // One of them, by chance, shows whether the peer sends what it announces.
         if self.promises.len() < MOST_PROMISES {
             let until = now.saturating_add(self.config.iwant_followup);
-            self.promises.push((number, *first, until));
+            self.promises.push(Promise {
+                number,
+                topic,
+                id: *first,
+                until,
+            });
         }
         let limit = self.config.largest_rpc;
         if let Some(peer) = self.numbered(number) {
@@ -1244,11 +1302,11 @@ impl Gossipsub {
     /// Punishes the peers that haven't sent what they announced.
     fn break_promises(&mut self, now: u64) {
         let promises = std::mem::take(&mut self.promises);
-        for (number, id, until) in promises {
-            if until > now {
-                self.promises.push((number, id, until));
+        for promise in promises {
+            if promise.until > now {
+                self.promises.push(promise);
             } else {
-                self.punish(number, 1.0);
+                self.punish(promise.number, 1.0);
             }
         }
     }

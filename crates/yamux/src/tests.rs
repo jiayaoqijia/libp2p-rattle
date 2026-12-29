@@ -120,6 +120,130 @@ fn data_waits_for_the_window() {
     }
 }
 
+/// A side that has a stream with so many bytes waiting, beyond the first window.
+fn with_waiting(size: usize) -> (Yamux, Vec<u8>) {
+    let mut side = Yamux::new(false, CONFIG);
+    side.receive(&frame(WINDOW, SYN, 1, 0)).unwrap();
+    let text: Vec<u8> = (0..FIRST_WINDOW as usize + size)
+        .map(|i| (i % 253) as u8)
+        .collect();
+    assert!(side.send(1, &text));
+    side.take_output();
+    assert_eq!(side.waiting(1), size);
+    (side, text[FIRST_WINDOW as usize..].to_vec())
+}
+
+/// The data in frames for stream 1, without their headers.
+fn data_in(mut frames: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some((header, rest)) = frames.split_first_chunk() {
+        let header = Header::read(header).unwrap();
+        assert_eq!((header.kind, header.stream), (DATA, 1));
+        let (data, after) = rest.split_at(header.length as usize);
+        out.extend_from_slice(data);
+        frames = after;
+    }
+    out
+}
+
+/// What waits is moved less often than it is sent, whatever the updates let out. And no
+/// more is kept of what was sent than of what waits.
+#[test]
+fn updates_let_out_what_waits() {
+    for most in [1, 100, 5000, 70_000] {
+        let mut numbers = Numbers(most as u64);
+        let (mut side, mut text) = with_waiting(300_000);
+        let mut got = Vec::new();
+        // The first window has let out some already.
+        let (mut sent, mut moved) = (FIRST_WINDOW as usize, 0);
+        for round in 0.. {
+            // With updates of one byte it would take long to the end.
+            if got.len() == text.len() || round == 200_000 {
+                break;
+            }
+            if numbers.below(1000) == 0 && text.len() < 600_000 {
+                let more = vec![round as u8; numbers.below(10_000)];
+                assert!(side.send(1, &more));
+                text.extend(more);
+            }
+            let place = side.streams[0].waiting.as_ptr();
+            let size = 1 + numbers.below(most);
+            side.receive(&frame(WINDOW, 0, 1, size as u32)).unwrap();
+            let left = side.waiting(1);
+            if side.streams[0].waiting.as_ptr() != place {
+                moved += left;
+            }
+            let data = data_in(&side.take_output());
+            assert_eq!(data.len(), size.min(text.len() - got.len()));
+            sent += data.len();
+            got.extend(data);
+            assert_eq!(left, text.len() - got.len());
+            assert!(moved <= sent, "{moved} {sent}");
+            assert!(side.streams[0].waiting.len() <= 2 * left);
+        }
+        assert!(text.starts_with(&got) && got.len() > 150_000);
+    }
+}
+
+/// Updates that add nothing, that are for no stream, and that add more than fits.
+#[test]
+fn updates_of_any_size() {
+    let (mut side, text) = with_waiting(100_000);
+    let place = side.streams[0].waiting.as_ptr();
+    for update in [
+        frame(WINDOW, 0, 1, 0),
+        frame(DATA, 0, 1, 0),
+        frame(WINDOW, 0, 3, 0),
+        frame(WINDOW, 0, 3, u32::MAX),
+        frame(WINDOW, ACK, 1, 0),
+    ] {
+        assert_eq!(side.receive(&update.repeat(100)), Ok(Vec::new()));
+        assert_eq!(side.take_output(), Vec::new());
+    }
+    assert_eq!(side.streams[0].waiting.as_ptr(), place);
+    assert_eq!(side.waiting(1), text.len());
+    // No stream may have the number 0, whatever is said of it.
+    let (mut other, _) = with_waiting(1);
+    assert_eq!(other.receive(&frame(WINDOW, 0, 0, 0)), Err(BrokenRules));
+    // The window stays at the most that fits, and doesn't start again from zero.
+    side.receive(&frame(WINDOW, 0, 1, u32::MAX)).unwrap();
+    assert_eq!(data_in(&side.take_output()), text);
+    let more = text.len() as u32 + 1;
+    assert_eq!(side.receive(&frame(WINDOW, 0, 1, more)), Ok(Vec::new()));
+    for _ in 0..20 {
+        side.send(1, &text);
+        assert_eq!(data_in(&side.take_output()), text);
+    }
+    assert_eq!(side.waiting(1), 0);
+}
+
+/// The end of a stream comes after all that waited, and the stream is forgotten then if the
+/// other side had finished before.
+#[test]
+fn the_end_waits_for_the_window() {
+    for is_first in [true, false] {
+        let (mut side, text) = with_waiting(50_000);
+        let end = frame(WINDOW, FIN, 1, 0);
+        if is_first {
+            assert_eq!(side.receive(&end).unwrap(), [Event::Finished(1)]);
+        }
+        side.finish(1);
+        side.receive(&frame(WINDOW, 0, 1, 49_999)).unwrap();
+        assert_eq!(data_in(&side.take_output()), text[..49_999]);
+        assert_eq!(side.waiting(1), 1);
+        assert_eq!(side.receive(&frame(WINDOW, 0, 1, 7)), Ok(Vec::new()));
+        let mut expected = frame(DATA, 0, 1, 1);
+        expected.push(text[49_999]);
+        expected.extend(frame(DATA, FIN, 1, 0));
+        assert_eq!(side.take_output(), expected);
+        assert_eq!(side.streams.len(), !is_first as usize);
+        if !is_first {
+            assert_eq!(side.receive(&end).unwrap(), [Event::Finished(1)]);
+            assert_eq!(side.streams.len(), 0);
+        }
+    }
+}
+
 #[test]
 fn a_reader_that_does_not_read() {
     let mut second = Yamux::new(false, CONFIG);

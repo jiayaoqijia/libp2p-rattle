@@ -10,8 +10,9 @@ specifications. The numbers behind the names are the commits that were read.
 | [nim-libp2p](https://github.com/vacp2p/nim-libp2p) | bf9a2b3 | The smallest complete one, so the reference for size |
 | [Lighthouse](https://github.com/sigp/lighthouse), with rust-libp2p's gossipsub | 57c2abc | Scores |
 | [Prysm](https://github.com/OffchainLabs/prysm), with go-libp2p | b469a26 | Scores, IWANT |
-| [Teku](https://github.com/Consensys/teku), with jvm-libp2p | 019ea0b | Limits, scores |
-| [Lodestar](https://github.com/ChainSafe/lodestar), with js-libp2p | 02a513b | Limits |
+| [Teku](https://github.com/Consensys/teku), with jvm-libp2p | 019ea0b | Limits, scores. Copies that are known by their bytes at a41c092. |
+| [Lodestar](https://github.com/ChainSafe/lodestar), with js-libp2p | 02a513b | Limits. Copies that are known by their bytes at 88c64c3. |
+| [SipHash](https://github.com/veorq/SipHash) | 32d0676 | The hash with a secret key |
 | [go-mplex](https://github.com/libp2p/go-mplex) | 266d900 | What to do with late and wrong messages |
 | [js-libp2p](https://github.com/libp2p/js-libp2p), its mplex | 8c05200 | The same, as Lodestar has it |
 | [rust-libp2p](https://github.com/libp2p/rust-libp2p), its mplex | 1c9b3ca | The same, and streams that nobody reads |
@@ -82,8 +83,17 @@ specifications. The numbers behind the names are the commits that were read.
   three: accept, ignore and reject.
 - **Message ids are a hook,** since Ethereum's depend on whether snappy could decompress the
   message. Signed messages are refused, as Ethereum's `StrictNoSign` policy says.
-- **The seen messages are kept under a salted hash** (nim-libp2p's idea), so that nobody can
-  choose ids that make the table slow.
+- **A copy is known by its bytes,** before the rules unpack it, as in Teku and Lodestar. Each
+  message has a quick name, which is SipHash-1-3 of its topic and its data with 128 bits and
+  a key that only this node knows. What came in the same bytes before is the same message,
+  and counts as a copy like any other. Only other bytes are unpacked, as one message can be
+  packed in many ways, and then its id says whether it was seen. Teku's quick name is a
+  SHA-256, and Lodestar's an xxHash with a random start. SipHash is made for a secret key,
+  and takes less time than it took to decrypt the message, also where the CPU helps with
+  SHA-256.
+- **Topics, ids and quick names are looked up by such a hash** (nim-libp2p salts its ids),
+  so that nobody can choose some that make a table slow. The last half a million quick names
+  are kept, at most twice as many, and none longer than the message's record.
 - **A promise for each IWANT** (go-libp2p): one of the ids that we ask for, chosen by chance,
   has to come within three seconds, or the peer's score falls. More would cost more memory
   than it helps. The promises of a topic end when this side leaves it, since it doesn't look at
@@ -95,8 +105,22 @@ specifications. The numbers behind the names are the commits that were read.
   the bytes to those that are. Lighthouse and Lodestar have a queue for each kind of message
   behind their libraries, which has the same effect for kinds, but not for peers.
 - **A message that has no room wasn't seen,** as in go-libp2p, which drops it before it is
-  marked if the queue for validation is full. So it can come again, also from another peer,
-  and nobody loses score. rust-libp2p marks it first.
+  marked if the queue for validation is full. Here it isn't even unpacked. So it can come
+  again, also from another peer, and nobody loses score. rust-libp2p marks it first.
+- **What is of no use has a limit too.** That a message isn't accepted, or that it was seen in
+  other bytes, shows only once it is unpacked. All peers together may send 128 MiB of that
+  at once (`most_waste`), and 32 MiB in a second (`waste_rate`). `Rules::size` says how much
+  a message counts for, and 1 KiB is added. Beyond the limit, a peer that has sent more than
+  a 32nd part of it has to wait. Only exact copies are taken from it then, nobody asks it
+  for anything, and it isn't blamed for what wasn't looked at. The others go on. What time
+  forgives is shared equally, and nobody gets more than a quarter of it. All behind one IP
+  address are one peer here, or behind the first half of one in IPv6, so a new id is no new
+  start.
+- **Honest peers don't come near it.** If a node has no use for anything, since its clock or
+  its execution client is behind, a slot counts for 82 MB: 128 columns of 100 KiB, a block and a
+  payload of 1 MiB each, 31,250 votes and 2048 other small messages. All of that may come at
+  once and from one peer, and three times as much in its time from many. An exact copy never
+  counts, however late it is or how often it comes, so neither do the answers to IWANT.
 - **IDONTWANT** (gossipsub 1.2) goes to the mesh for messages of 1000 bytes and
   more, as soon as they come and before they are validated, which is when it saves most.
 - **Prunes of peers outside of the mesh are ignored, and a backoff is a day at most**

@@ -2,14 +2,15 @@
 
 What was run, what came out, and how to repeat it. What is proved is in
 [SOUNDNESS.md](../SOUNDNESS.md), and not here. The numbers are of 21 December 2026,
-those of the broken code of 27 December, and those of Cargo's tests of 29 December.
+those of the broken code, of the copies and of Cargo's tests of 29 December.
 
 | What | Result |
 |---|---|
-| [Cargo's tests](#cargos-tests) | 114 of 114 pass |
+| [Cargo's tests](#cargos-tests) | 130 of 130 pass |
 | [Vectors with the proved program](#vectors-with-the-proved-program) | 3 of 3 pass |
 | [Swapped peers](#swapped-peers) | Messages come 6 to 7 % sooner in a simulated network |
-| [Broken code](#broken-code) | 45 of 45 faults refused, 4 of 4 harmless changes accepted |
+| [Copies](#copies) | One of 100 KiB takes 34 µs instead of 542 |
+| [Broken code](#broken-code) | 49 of 49 faults refused, 4 of 4 harmless changes accepted |
 | [Hostile connections](#hostile-connections) | 5000, and the program goes on |
 | [A private network](#a-private-network) | Blocks from Lighthouse, Prysm and Teku over yamux, and from Nimbus and Lodestar over mplex |
 
@@ -24,7 +25,7 @@ They run on any system. In these builds the cipher is a stand-in without a proof
 
 | Crate | Tests | Among them |
 |---|---|---|
-| `gossipsub` | 31 | Networks of nodes in memory, scores, floods, shares of the room for messages that wait, broken promises, grafts during a backoff, slow peers |
+| `gossipsub` | 47 | Networks of nodes in memory, scores, floods, shares of the room for messages that wait, broken promises, grafts during a backoff, slow peers, copies in the same bytes and in others, the limit for what is of no use, SipHash as OpenSSL has it |
 | `yamux` | 12 | Windows, updates of any size and how many bytes they move, limits, resets, broken rules, streams and nonsense at random |
 | `mplex` | 10 | The specification's bytes, the same number on both sides, limits, resets, broken rules, streams and nonsense at random |
 | `p2p_connection` | 10 | Both multiplexers, a side with only mplex that dials or listens, and one that refuses yamux and sees each byte that is sent. 2000 conversations with a peer that has a good key and sends nonsense inside of the encryption. |
@@ -64,17 +65,44 @@ Every node still gets every message. A simulation says little about real network
 why [eth-cl-rattle](https://github.com/alt-research/eth-cl-rattle/blob/main/docs/TESTS.md)
 measured it on one.
 
+## Copies
+
+A node gets most messages several times. This is the median time in microseconds that `receive`
+takes for the first one and for one from another peer, with 100 peers and Ethereum's rules,
+which unpack a message and hash it with SHA-256 for its id:
+
+| Message | The first, before | Now | A copy, before | Now |
+|---|---|---|---|---|
+| A vote, 240 bytes | 6.3 | 4.6 | 5.7 | 1.7 |
+| A column, 100 KiB | 562 | 596 | 542 | 34 |
+| A block, 1 MiB, of which half can be packed | 6575 | 6377 | 6497 | 188 |
+
+And this is what a made-up slot takes in milliseconds, with each message once and three copies
+of it. On Hoodi, a node got about three times as many bytes in copies as in new messages. The
+usual node has two subnets of votes with 488 each, 8 columns, 1024 aggregates, 128 messages of a
+sync committee, and a block and a payload of 200 KiB each. The other one has 64 subnets, 128
+columns, 4 subnets of the sync committee, and 1 MiB each.
+
+| Node | Before | Now | Of that for copies, before | Now |
+|---|---|---|---|---|
+| A usual one, 2138 messages | 118 | 53 | 66 | 13 |
+| One with everything, 32,898 messages | 1510 | 808 | 881 | 250 |
+
+A small program around the library measured it, which isn't kept here, on a Xeon at 2.2 GHz
+without instructions for SHA-256 that was busy with other work. These are the middle ones of
+three runs of both in turns. Copies that were packed in another way still have to be unpacked.
+
 ## Broken code
 
 ```sh
 tools/break_proofs.py ../broken
 ```
 
-It changes the code in 45 ways that could make it panic or never end, one at a time: a bound
+It changes the code in 49 ways that could make it panic or never end, one at a time: a bound
 that is off by one, a check that is gone, a loop that doesn't move on. Each one leaves a goal
-open. Four changes that look alike but are harmless are accepted. It took less than 4 minutes on
-32 cores. This says that the proofs watch these places. It says nothing about faults that
-lead to a wrong answer, which they don't look for.
+open. Four changes that look alike but are harmless are accepted. It took 12 minutes on 32 cores
+that were busy with other work. This says that the proofs watch these places. It says nothing
+about faults that lead to a wrong answer, which they don't look for.
 
 ## Hostile connections
 

@@ -1,13 +1,16 @@
 // gossipsub, by which the nodes of a network pass on messages in topics.
 
 mod config;
+mod copies;
 mod peer;
+mod quick;
 mod random;
 mod records;
 mod router;
 mod score;
 mod timing;
 mod waiting;
+mod waste;
 
 pub use config::{Clock, Config, ScoreConfig, TopicConfig, decay};
 pub use peer::Version;

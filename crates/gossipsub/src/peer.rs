@@ -40,6 +40,8 @@ pub struct Peer {
     pub asked: usize,
     /// The messages that it has no need of, with the heartbeat in which it said so.
     pub unwanted: Vec<(u64, MessageId)>,
+    /// When a message of it was dropped last without a look at which one it was.
+    pub unread: Option<u64>,
     rpcs: Vec<Vec<u8>>,
     /// The fields of the next RPC, and those of its control message.
     fields: Vec<u8>,
@@ -62,9 +64,22 @@ impl Peer {
             ihaves: 0,
             asked: 0,
             unwanted: Vec::new(),
+            unread: None,
             rpcs: Vec::new(),
             fields: Vec::new(),
             control: Vec::new(),
+        }
+    }
+
+    /// Where it comes from, which is harder to change than an id. Of IPv6, whoever has an
+    /// address mostly has all that begin with the same half.
+    pub fn origin(&self) -> &[u8] {
+        if self.ip.is_empty() {
+            return self.id.as_bytes();
+        }
+        match self.ip.first_chunk::<8>() {
+            Some(half) => half,
+            None => &self.ip,
         }
     }
 

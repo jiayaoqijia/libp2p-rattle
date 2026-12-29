@@ -99,6 +99,12 @@ FAULTS = [
          "                used[*place] = true;")]),
     ("gossipsub", "timing.rs", "an underflow", [
         ("timed.had.push((number, now.saturating_sub(timed.since)));", "timed.had.push((number, now - timed.since));")]),
+    ("gossipsub", "quick.rs", "a loop without an end", [("            rest = after;\n", "")]),
+    ("gossipsub", "quick.rs", "a shift by too much", [("word = word << 8 |", "word = word << text.len() |")]),
+    ("gossipsub", "waste.rs", "a division by zero", [
+        ("sum.checked_div(shares).unwrap_or(0)", "(sum / self.by_origin.len())")]),
+    ("gossipsub", "waste.rs", "an overflow that peers choose", [
+        ("*sent = sent.saturating_add(new);", "*sent += new;")]),
     ("p2p_connection", "connection.rs", "an underflow", [
         ("data.len().saturating_sub(rest.len())", "(data.len() - rest.len())")]),
     ("p2p_connection", "connection.rs", "an index past the end", [

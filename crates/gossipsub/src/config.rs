@@ -57,6 +57,13 @@ pub struct Config {
     /// messages and half of the bytes to those that are.
     pub most_pending: usize,
     pub most_pending_bytes: usize,
+    /// How many bytes all peers together can send without use at once, and in a second:
+    /// messages that are not accepted, and copies that were packed in another way. They count
+    /// as `Rules::size` says, and 1024 more for each. Beyond that, a peer has to wait that has
+    /// sent more than one part of 32, and only exact copies of it are still taken. All peers at
+    /// one address count as one here.
+    pub most_waste: usize,
+    pub waste_rate: usize,
     pub scores: ScoreConfig,
 }
 
@@ -324,6 +331,10 @@ impl Config {
             most_topics: 1024,
             most_pending: 4096,
             most_pending_bytes: 256 << 20,
+            // A slot of which this side can use nothing has 82 MB, with 128 columns and the
+            // votes of a million validators.
+            most_waste: 128 << 20,
+            waste_rate: 32 << 20,
             scores: ScoreConfig::ethereum(clock),
         }
     }

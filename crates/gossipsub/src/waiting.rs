@@ -99,13 +99,21 @@ impl Waiting {
             messages: most.messages.checked_div(parts).unwrap_or(0),
             bytes: most.bytes.checked_div(parts).unwrap_or(0),
         };
-        let mut own = Share::NONE;
+        self.share(number).has_room(is_vital, bytes, &part)
+    }
+
+    fn share(&self, number: u64) -> Share {
         for (other, share) in &self.by_peer {
             if *other == number {
-                own = *share;
+                return *share;
             }
         }
-        own.has_room(is_vital, bytes, &part)
+        Share::NONE
+    }
+
+    /// All that waits and came first from a peer.
+    pub fn load(&self, number: u64) -> Load {
+        self.share(number).all
     }
 
     pub fn add(&mut self, number: u64, is_vital: bool, bytes: usize) {

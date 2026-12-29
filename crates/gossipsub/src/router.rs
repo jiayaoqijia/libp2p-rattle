@@ -6,23 +6,27 @@
 
 use crate::config::{Config, TopicConfig};
 use crate::peer::{Peer, Version};
+use crate::quick::{Name, Quick};
 use crate::random::Random;
-use crate::records::{MessageId, Place, Record, Records, Verdict, secret_key};
+use crate::records::{MessageId, Place, Record, Records, Verdict};
 use crate::score::{shrink, surplus};
 use crate::timing::Timing;
 use crate::waiting::Load;
+use crate::waste::Waste;
 use p2p_address::PeerId;
 use p2p_table::Table;
 use p2p_wire::{BadMessage, Field, next_field};
 
 /// What the network's rules decide.
 pub trait Rules {
-    /// The name of a message.
+    /// The name of a message, for which nothing but the topic and the data may count. It isn't
+    /// asked for again when the same data comes again soon.
     fn message_id(&self, topic: &[u8], data: &[u8]) -> MessageId;
     /// Whether a topic exists. What peers say of others isn't kept.
     fn is_topic(&self, topic: &[u8]) -> bool;
     /// How many bytes a message takes until its verdict, with what the user makes of it. It
-    /// counts for `most_pending_bytes`.
+    /// counts for `most_pending_bytes` and `most_waste`, and is asked for before `message_id`,
+    /// so it has to be quick to tell.
     fn size(&self, topic: &[u8], data: &[u8]) -> usize;
 }
 
@@ -102,12 +106,13 @@ pub struct Gossipsub {
     random: Random,
     topics: Vec<Topic>,
     /// The places of the topics, by a secret hash of their names, which others choose.
-    names: Table<(u64, u64), usize>,
-    secret: [u8; 32],
+    names: Table<Name, usize>,
+    quick: Quick,
     peers: Vec<Peer>,
     records: Records,
     promises: Vec<Promise>,
     timing: Timing,
+    waste: Waste,
     events: Vec<Event>,
     /// How many connections and heartbeats there were.
     connections: u64,
@@ -172,16 +177,18 @@ fn read_topic(message: &[u8]) -> Result<(&[u8], Option<u64>), BadMessage> {
 impl Gossipsub {
     /// `seed` has to be random and secret.
     pub fn new(config: Config, seed: &[u8; 32], now: u64) -> Gossipsub {
+        let quick = Quick::new(seed);
         Gossipsub {
             config,
             random: Random::new(seed),
             topics: Vec::new(),
             names: Table::new(),
-            secret: *seed,
+            quick,
             peers: Vec::new(),
-            records: Records::new(seed),
+            records: Records::new(quick),
             promises: Vec::new(),
             timing: Timing::new(),
+            waste: Waste::new(now),
             events: Vec::new(),
             connections: 0,
             beat: 0,
@@ -231,7 +238,7 @@ impl Gossipsub {
     }
 
     fn topic(&self, name: &[u8]) -> Option<usize> {
-        let place = *self.names.get(&secret_key(&self.secret, name))?;
+        let place = *self.names.get(&self.quick.name(name))?;
         match self.topics.get(place) {
             Some(topic) if !topic.is_free && &topic.name[..] == name => Some(place),
             _ => None,
@@ -244,7 +251,7 @@ impl Gossipsub {
         if let Some(place) = self.topic(name) {
             return Some(place);
         }
-        let key = secret_key(&self.secret, name);
+        let key = self.quick.name(name);
         let mut place = 0usize;
         for topic in self.topics.iter_mut() {
             if topic.is_free {
@@ -394,7 +401,8 @@ impl Gossipsub {
     // Peers.
 
     /// Adds a peer with which there is a stream for RPCs, and tells it this side's topics.
-    /// Its old score counts if it is known. `ip` may be empty.
+    /// Its old score counts if it is known. `ip` has 4 bytes or 16, or none if it is one behind
+    /// which there can be everybody, since peers with the same one share some limits.
     pub fn connect(&mut self, id: &PeerId, version: Version, dialed: bool, ip: &[u8], now: u64) {
         if self.place(id).is_some() {
             self.disconnect(id, now);
@@ -434,8 +442,13 @@ impl Gossipsub {
             }
         }
         let is_bad = self.score_at(place, now) < 0.0;
+        // Once it is gone, nobody knows any more who sent what still waits.
+        let load = self.records.waiting.load(number);
         if let Some(peer) = self.peers.get_mut(place) {
             peer.left = Some(now);
+            if load.messages > 0 {
+                self.waste.add(peer.origin(), &load);
+            }
             peer.topics = Vec::new();
             peer.unwanted = Vec::new();
             peer.take_rpcs();
@@ -687,7 +700,8 @@ impl Gossipsub {
         };
         // What a peer has promised of it will be a copy, and so would keep no promise.
         self.keep_promise(id);
-        self.records.add(Record {
+        let bytes = self.quick.within(name).name(data);
+        let record = Record {
             id: *id,
             topic: place,
             verdict: Some(Verdict::Accept),
@@ -703,7 +717,8 @@ impl Gossipsub {
                 is_vital: false,
                 bytes: 0,
             },
-        });
+        };
+        self.records.add(record, bytes);
         let least = self.config.scores.publish_threshold;
         let good = Gossipsub::numbers(&self.followers(place, least, now));
         let joined = match self.topics.get(place) {
@@ -762,10 +777,13 @@ impl Gossipsub {
         record.decided = now;
         record.beat = beat;
         let place = record.topic;
+        let (first, bytes) = (record.place.number, record.place.bytes);
         let senders = record.senders.clone();
         let mut data = Vec::new();
         if verdict == Verdict::Accept {
             data = record.data.clone();
+        } else {
+            self.add_waste(first, bytes);
         }
         let Some(topic) = self.topics.get(place) else {
             return;
@@ -843,6 +861,35 @@ impl Gossipsub {
         waiting.has_room(number, is_vital, bytes, &most, peers)
     }
 
+    /// Counts a message of so many bytes that a peer has sent without use.
+    fn add_waste(&mut self, number: u64, bytes: usize) {
+        let load = Load { messages: 1, bytes };
+        for peer in &self.peers {
+            if peer.number == number && peer.left.is_none() {
+                self.waste.add(peer.origin(), &load);
+            }
+        }
+    }
+
+    /// Whether a peer has sent so much without use that only exact copies of it are taken for
+    /// now. What still waits for a verdict counts too.
+    fn has_to_wait(&self, number: u64) -> bool {
+        let load = self.records.waiting.load(number);
+        for peer in &self.peers {
+            if peer.number == number {
+                let most = self.config.most_waste;
+                return self.waste.has_to_wait(peer.origin(), &load, most);
+            }
+        }
+        false
+    }
+
+    /// Notes who has sent a message that was seen before.
+    fn has_again(&mut self, id: &MessageId, number: u64, now: u64) {
+        self.timing.has(id, number, now);
+        self.receive_copy(id, number, now);
+    }
+
     fn receive_message<R: Rules>(
         &mut self,
         number: u64,
@@ -881,20 +928,31 @@ impl Gossipsub {
             }
             return Ok(());
         }
+        let quick = self.quick.within(name).name(data);
+        if let Some(id) = self.records.id_of(&quick) {
+            self.has_again(&id, number, now);
+            return Ok(());
+        }
+        // To know more of the message, the rules have to unpack it. Without room for it that is
+        // no use. It doesn't count as seen then, so that it can come again from any peer.
+        let bytes = rules.size(name, data);
+        if self.has_to_wait(number) || !self.has_room(place, number, bytes) {
+            if let Some(peer) = self.numbered(number) {
+                peer.unread = Some(now);
+            }
+            return Ok(());
+        }
         let id = rules.message_id(name, data);
         if self.records.has(&id) {
-            self.timing.has(&id, number, now);
-            self.receive_copy(&id, number, now);
+            // It was packed in another way.
+            self.records.add_copy(&id, quick);
+            self.add_waste(number, bytes);
+            self.has_again(&id, number, now);
             return Ok(());
         }
         // Promises are made only for messages that weren't seen, so a copy keeps none.
         self.keep_promise(&id);
-        // Without room it doesn't count as seen, so that it can come again from any peer.
-        let bytes = rules.size(name, data);
-        if !self.has_room(place, number, bytes) {
-            return Ok(());
-        }
-        self.records.add(Record {
+        let record = Record {
             id,
             topic: place,
             verdict: None,
@@ -909,7 +967,8 @@ impl Gossipsub {
                 is_vital,
                 bytes,
             },
-        });
+        };
+        self.records.add(record, quick);
         if self.is_timed(place) {
             self.start_timing(place, &id, number, now);
         }
@@ -1110,8 +1169,9 @@ impl Gossipsub {
             Some(topic) => topic.joined,
             None => false,
         };
-        // What has no room now would be dropped again. Peers announce it more than once.
-        if !is_joined || room == 0 || !self.has_room(topic, number, 0) {
+        // What isn't looked at now would be dropped again. Peers announce it more than once.
+        let is_read = !self.has_to_wait(number) && self.has_room(topic, number, 0);
+        if !is_joined || room == 0 || !is_read {
             return Ok(());
         }
         let mut wanted: Vec<MessageId> = Vec::new();
@@ -1246,6 +1306,7 @@ impl Gossipsub {
     pub fn heartbeat(&mut self, now: u64) {
         self.beat = self.beat.saturating_add(1);
         self.break_promises(now);
+        self.waste.forgive(now, self.config.waste_rate);
         let interval = self.config.scores.decay_interval;
         let decays = now.saturating_sub(self.decayed) >= interval;
         if decays {
@@ -1299,14 +1360,23 @@ impl Gossipsub {
         }
     }
 
-    /// Punishes the peers that haven't sent what they announced.
+    /// Punishes the peers that haven't sent what they announced. If something of a peer was
+    /// dropped meanwhile without a look at it, that may have been the message.
     fn break_promises(&mut self, now: u64) {
         let promises = std::mem::take(&mut self.promises);
         for promise in promises {
             if promise.until > now {
                 self.promises.push(promise);
-            } else {
-                self.punish(promise.number, 1.0);
+                continue;
+            }
+            let made = promise.until.saturating_sub(self.config.iwant_followup);
+            let unread = match self.numbered(promise.number) {
+                Some(peer) => peer.unread,
+                None => continue,
+            };
+            match unread {
+                Some(time) if time >= made => {}
+                _ => self.punish(promise.number, 1.0),
             }
         }
     }

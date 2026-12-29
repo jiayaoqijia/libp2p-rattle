@@ -1,0 +1,12 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.gossipsub.crate.given use quick-impl-Quick-name-given
+from RattleGenerated.Prelude use length, ⊤
+
+abbrev pub quick-impl-Quick-name {𝓁} : quick-impl-Quick-name-given {𝓁, _}
+quick-impl-Quick-name = record {
+  loop-rest = λ now. ⊤;
+  loop-rest-measure = λ now. length now.rest;
+  loop-byte = λ now. ⊤;
+}

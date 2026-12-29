@@ -1,8 +1,9 @@
 // The messages that were seen: whether they are good, who sent them, and for a few
 // heartbeats their data.
 
+use crate::copies::Copies;
+use crate::quick::{Name, Quick};
 use crate::waiting::Waiting;
-use p2p_sha256::sha256;
 use p2p_table::Table;
 
 /// The name of a message, which has 20 bytes on Ethereum.
@@ -48,22 +49,13 @@ pub struct Place {
     pub bytes: usize,
 }
 
-/// A key for a table whose keys others choose: they can't tell which share a place.
-pub fn secret_key(secret: &[u8; 32], bytes: &[u8]) -> (u64, u64) {
-    let mut text = secret.to_vec();
-    text.extend_from_slice(bytes);
-    let h = sha256(&text);
-    (
-        u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]),
-        u64::from_le_bytes([h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]]),
-    )
-}
-
 pub struct Records {
     /// Hides from others which ids share a place in the table.
-    secret: [u8; 32],
+    quick: Quick,
     /// Where the records are, counted from the first one ever.
-    places: Table<(u64, u64), u64>,
+    places: Table<Name, u64>,
+    /// The same by the bytes that came.
+    pub copies: Copies,
     /// How many records were dropped before the first one that is kept.
     dropped: u64,
     list: Vec<Record>,
@@ -74,10 +66,11 @@ pub struct Records {
 }
 
 impl Records {
-    pub fn new(secret: &[u8; 32]) -> Records {
+    pub fn new(quick: Quick) -> Records {
         Records {
-            secret: *secret,
+            quick,
             places: Table::new(),
+            copies: Copies::new(),
             dropped: 0,
             list: Vec::new(),
             fresh: Vec::new(),
@@ -85,8 +78,8 @@ impl Records {
         }
     }
 
-    fn key(&self, id: &MessageId) -> (u64, u64) {
-        secret_key(&self.secret, id)
+    fn key(&self, id: &MessageId) -> Name {
+        self.quick.name(id)
     }
 
     pub fn has(&self, id: &MessageId) -> bool {
@@ -103,6 +96,19 @@ impl Records {
         self.at(place)
     }
 
+    /// The id of a message that came in the same bytes before. `bytes` is their quick name.
+    pub fn id_of(&mut self, bytes: &Name) -> Option<MessageId> {
+        let place = self.copies.get(bytes)?;
+        Some(self.at(place)?.id)
+    }
+
+    /// Notes that a message that was seen has also come in other bytes.
+    pub fn add_copy(&mut self, id: &MessageId, bytes: Name) {
+        if let Some(place) = self.places.get(&self.key(id)) {
+            self.copies.add(bytes, *place);
+        }
+    }
+
     /// Notes the verdict on a message that waits for one.
     pub fn decide(&mut self, id: &MessageId, verdict: Verdict) -> Option<&mut Record> {
         if self.get(id)?.verdict.is_some() {
@@ -116,10 +122,11 @@ impl Records {
         Some(record)
     }
 
-    /// Adds a message that wasn't seen before.
-    pub fn add(&mut self, record: Record) {
+    /// Adds a message that wasn't seen before. `bytes` is the quick name of its data.
+    pub fn add(&mut self, record: Record, bytes: Name) {
         let place = self.dropped.saturating_add(self.list.len() as u64);
         self.places.insert(self.key(&record.id), place);
+        self.copies.add(bytes, place);
         if record.verdict.is_none() {
             let place = record.place;
             self.waiting.add(place.number, place.is_vital, place.bytes);
@@ -201,6 +208,7 @@ impl Records {
             self.dropped = self.dropped.saturating_add(old as u64);
             let dropped = self.dropped;
             self.places.retain(|_, place| *place >= dropped);
+            self.copies.forget(dropped);
         }
     }
 

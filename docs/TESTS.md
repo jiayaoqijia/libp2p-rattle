@@ -25,7 +25,7 @@ They run on any system. In these builds the cipher is a stand-in without a proof
 
 | Crate | Tests | Among them |
 |---|---|---|
-| `gossipsub` | 47 | Networks of nodes in memory, scores, floods, shares of the room for messages that wait, broken promises, grafts during a backoff, slow peers, copies in the same bytes and in others, the limit for what is of no use, SipHash as OpenSSL has it |
+| `gossipsub` | 50 | Networks of nodes in memory, scores, floods, shares of the room for messages that wait, broken promises, grafts during a backoff, slow peers, copies in the same bytes and in others, the limit for what is of no use, SipHash as OpenSSL has it |
 | `yamux` | 12 | Windows, updates of any size and how many bytes they move, limits, resets, broken rules, streams and nonsense at random |
 | `mplex` | 10 | The specification's bytes, the same number on both sides, limits, resets, broken rules, streams and nonsense at random |
 | `p2p_connection` | 10 | Both multiplexers, a side with only mplex that dials or listens, and one that refuses yamux and sees each byte that is sent. 2000 conversations with a peer that has a good key and sends nonsense inside of the encryption. |

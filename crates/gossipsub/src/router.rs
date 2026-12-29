@@ -48,6 +48,10 @@ pub enum Event {
 /// The longest time in milliseconds that a peer can make this side wait: a day.
 const LONGEST_BACKOFF: u64 = 86_400_000;
 
+/// How many peers a topic remembers at most that have to stay out of its mesh. New peer ids
+/// cost nothing.
+const MOST_BACKOFFS: usize = 4096;
+
 /// How many messages wait at most for a peer that has promised them.
 const MOST_PROMISES: usize = 4096;
 
@@ -534,7 +538,9 @@ impl Gossipsub {
                 return;
             }
         }
-        topic.backoff.push((*id, until));
+        if topic.backoff.len() < MOST_BACKOFFS {
+            topic.backoff.push((*id, until));
+        }
     }
 
     fn join_mesh(&mut self, place: usize, number: u64, now: u64) {
@@ -589,9 +595,12 @@ impl Gossipsub {
         }
     }
 
-    /// Peers that could come into a mesh, with their scores.
+    /// Peers that could come into a mesh, with their scores. This side waits a little longer
+    /// than the other one: that one has heard of the backoff later, and punishes who comes
+    /// before it is over.
     fn candidates(&self, topic: usize, now: u64) -> Vec<(u64, f64)> {
         let mut out = Vec::new();
+        let over = now.saturating_sub(self.config.backoff_slack);
         for (number, score) in self.followers(topic, 0.0, now) {
             if self.is_in_mesh(topic, number) {
                 continue;
@@ -599,7 +608,7 @@ impl Gossipsub {
             let mut waits = false;
             for peer in &self.peers {
                 if peer.number == number {
-                    waits = self.backoff(topic, &peer.id, now).is_some();
+                    waits = self.backoff(topic, &peer.id, over).is_some();
                 }
             }
             if !waits {
@@ -1287,8 +1296,14 @@ impl Gossipsub {
         let Some(place) = self.topic(name) else {
             return Ok(());
         };
-        // Without this, a peer could fill the list with topics that nobody has.
-        if !self.is_in_mesh(place, number) {
+        // A peer that leaves a topic says so first, and is out of the mesh by then. The backoff
+        // that it asks for counts nevertheless. For topics that this side doesn't follow, it
+        // would only fill the list.
+        let joined = match self.topics.get(place) {
+            Some(topic) => topic.joined,
+            None => false,
+        };
+        if !joined {
             return Ok(());
         }
         self.leave_mesh(place, number);
@@ -1314,6 +1329,7 @@ impl Gossipsub {
             self.decay(now);
         }
         self.settle(now);
+        let over = now.saturating_sub(self.config.backoff_slack);
         for topic in 0..self.topics.len() {
             let (joined, sends) = match self.topics.get_mut(topic) {
                 Some(topic) => {
@@ -1322,7 +1338,7 @@ impl Gossipsub {
                     }
                     let backoff = std::mem::take(&mut topic.backoff);
                     for (peer, until) in backoff {
-                        if until > now {
+                        if until > over {
                             topic.backoff.push((peer, until));
                         }
                     }

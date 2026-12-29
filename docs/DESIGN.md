@@ -123,8 +123,14 @@ specifications. The numbers behind the names are the commits that were read.
   counts, however late it is or how often it comes, so neither do the answers to IWANT.
 - **IDONTWANT** (gossipsub 1.2) goes to the mesh for messages of 1000 bytes and
   more, as soon as they come and before they are validated, which is when it saves most.
-- **Prunes of peers outside of the mesh are ignored, and a backoff is a day at most**
-  (nim-libp2p). Otherwise a peer could fill lists, or lock itself out for years.
+- **The backoff of a prune counts for peers outside of the mesh too,** as in rust-libp2p. A peer
+  that leaves a topic says so before it prunes, so it is out of the mesh by then. Without its
+  backoff, this side would graft it too early if it came back, and lose score there. Prunes for
+  topics that this side doesn't follow are ignored. A backoff is a day at most (nim-libp2p), and a
+  topic remembers 4096 of them, so a peer can't fill lists or lock itself out for years.
+- **This side waits 700 ms longer than a backoff** before it grafts, as in rust-libp2p, where it is
+  one heartbeat, too. The other one has noted the backoff a little later, and would punish who
+  comes before it is over.
 - **A graft during the backoff costs score,** and twice that within the first ten seconds, as
   the specification says.
 - **Budgets per heartbeat**: 10 IHAVE messages and 5000 ids for each peer, and each message is

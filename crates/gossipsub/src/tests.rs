@@ -615,6 +615,9 @@ fn grafts_and_prunes() {
     node.heartbeat(30_900);
     assert!(node.mesh(TOPIC).is_empty());
     node.heartbeat(31_100);
+    assert!(heard(&mut node, &id).is_empty());
+    // The other side has noted that later.
+    node.heartbeat(31_800);
     assert_eq!(heard(&mut node, &id), [Said::Graft]);
     node.unsubscribe(TOPIC, 40_000);
     let said = heard(&mut node, &id);
@@ -634,8 +637,106 @@ fn grafts_and_prunes() {
     let mut node = node_with(1);
     node.receive(&id, &graft(), &Simple, 0).unwrap();
     node.receive(&id, &prune(u64::MAX), &Simple, 0).unwrap();
-    node.heartbeat(86_400_001);
+    node.heartbeat(86_400_699);
+    assert!(node.mesh(TOPIC).is_empty());
+    node.heartbeat(86_400_700);
     assert!(node.mesh(TOPIC) == [id]);
+}
+
+/// A peer that isn't in the mesh can ask to stay out of it, but only for a topic that this
+/// side follows.
+#[test]
+fn prunes_from_outside_of_the_mesh() {
+    let mut node = node_with(1);
+    let id = peer(0);
+    node.receive(&id, &prune(30), &Simple, 0).unwrap();
+    node.heartbeat(700);
+    node.heartbeat(30_600);
+    assert!(node.mesh(TOPIC).is_empty());
+    node.heartbeat(30_700);
+    assert!(node.mesh(TOPIC) == [id]);
+    let mut node = node_with(1);
+    node.unsubscribe(TOPIC, 0);
+    node.receive(&id, &prune(30), &Simple, 0).unwrap();
+    node.subscribe(TOPIC, block_topic(), 100);
+    node.heartbeat(700);
+    assert!(node.mesh(TOPIC) == [id]);
+}
+
+/// New peer ids cost nothing, so a topic remembers only so many of them.
+#[test]
+fn only_so_many_backoffs() {
+    let mut node = node_with(0);
+    for i in 0..4097 {
+        node.connect(&peer(i), Version::V12, true, &[], 0);
+        node.receive(&peer(i), &prune(3600), &Simple, 0).unwrap();
+        node.disconnect(&peer(i), 0);
+    }
+    for i in [0, 4095, 4096] {
+        node.connect(&peer(i), Version::V12, true, &[], 0);
+        node.receive(&peer(i), &subscription(true), &Simple, 0)
+            .unwrap();
+    }
+    node.heartbeat(700);
+    assert!(node.mesh(TOPIC) == [peer(4096)]);
+    // Later there is room again.
+    node.heartbeat(3_600_700);
+    assert_eq!(node.mesh(TOPIC).len(), 3);
+}
+
+/// Brings what two routers have to say to each other, which takes some milliseconds.
+fn exchange(left: &mut Gossipsub, right: &mut Gossipsub, now: u64, takes: u64) {
+    for _ in 0..4 {
+        for (_, rpc) in left.take_rpcs() {
+            right.receive(&peer(1), &rpc, &Simple, now + takes).unwrap();
+        }
+        for (_, rpc) in right.take_rpcs() {
+            left.receive(&peer(2), &rpc, &Simple, now + takes).unwrap();
+        }
+    }
+}
+
+/// Validators leave vote topics and come back to them soon. Nobody loses points for that.
+#[test]
+fn who_leaves_a_topic_and_comes_back_soon() {
+    for away in [500, 2000, 6000, 9998, 10_000, 10_002, 14_000] {
+        let (mut left, mut right) = (router(1), router(2));
+        left.connect(&peer(2), Version::V12, true, &[], 0);
+        right.connect(&peer(1), Version::V12, false, &[], 0);
+        left.subscribe(TOPIC, block_topic(), 0);
+        right.subscribe(TOPIC, block_topic(), 0);
+        exchange(&mut left, &mut right, 0, 3);
+        left.heartbeat(50);
+        exchange(&mut left, &mut right, 50, 3);
+        let mut now = 100;
+        for round in 0..8 {
+            assert!(left.mesh(TOPIC) == [peer(2)], "{away} {round}");
+            assert!(right.mesh(TOPIC) == [peer(1)], "{away} {round}");
+            left.unsubscribe(TOPIC, now);
+            // This takes longer than what comes later, so the other side's wait ends later.
+            exchange(&mut left, &mut right, now, 40);
+            let back = now + away;
+            let end = now + 21_000;
+            while now < end {
+                now = if now < back {
+                    back.min(now + 700)
+                } else {
+                    end.min(now + 700)
+                };
+                if now == back {
+                    left.subscribe(TOPIC, block_topic(), now);
+                }
+                exchange(&mut left, &mut right, now, 3);
+                left.heartbeat(now);
+                // The other one's heart beats at another time.
+                right.heartbeat(now + 1);
+                exchange(&mut left, &mut right, now + 1, 3);
+            }
+        }
+        // Too early a graft would have cost points for each round.
+        assert!(left.score(&peer(2), now) >= Some(0.0), "{away}");
+        assert!(right.score(&peer(1), now) >= Some(0.0), "{away}");
+    }
 }
 
 #[test]

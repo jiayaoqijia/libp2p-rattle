@@ -25,6 +25,8 @@ pub struct Config {
     /// same after it has left the topic.
     pub prune_backoff: u64,
     pub unsubscribe_backoff: u64,
+    /// How much longer this side waits before it grafts such a peer itself: a heartbeat.
+    pub backoff_slack: u64,
     /// A peer that comes back sooner than this is punished twice.
     pub graft_flood: u64,
     /// How many announcements of a peer are read between two heartbeats, and for how many
@@ -314,6 +316,7 @@ impl Config {
             fanout_ttl: 60_000,
             prune_backoff: 60_000,
             unsubscribe_backoff: 10_000,
+            backoff_slack: 700,
             graft_flood: 10_000,
             most_ihave_messages: 10,
             most_ihave_ids: 5000,
